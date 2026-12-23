@@ -1,0 +1,18 @@
+# Normalize line endings so a checkout on any platform, and any file
+# committed from one, lands in the repository with LF. Shell scripts with
+# CRLF endings fail on Linux in ways that are hard to read: the trailing
+# \r becomes part of the last token on every line.
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.def   text eol=lf
+*.md    text eol=lf
+
+# Binary, never touched
+*.sif   binary
+*.pt    binary
+*.dcd   binary
+*.pdf   binary
+*.png   binary
+*.zip   binary

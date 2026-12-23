@@ -13,6 +13,13 @@ env, or on the host. mdtraj is used only if present, to count ensemble frames.
 
 Usage:
     python3 make_report.py --workdir <run dir> [--jobname NAME] [--container FILE]
+                           [--engine asam|bioemu2]
+
+--engine names the program that generated the ensembles. The default, asam,
+writes exactly what this script has always written. bioemu2 changes the
+wording that would otherwise credit aSAM, and adds what only a BioEmu2 run
+has: how many frames were generated and how many kept, which alignment was
+used, and how close each ensemble comes to the input structure.
 """
 
 import argparse
@@ -42,6 +49,38 @@ def rule(c="-"):
 
 def head(title):
     return f"{rule()}\n {title}\n{rule()}"
+
+
+# Wording that depends on which program generated the ensembles. Everything
+# under "asam" is the text this report has always carried.
+ENGINES = {
+    "asam": {
+        "name": "aSAM",
+        "heading": "6. ENSEMBLE GENERATION (aSAM / SAM2)",
+        "numbering_note": [
+            " NOTE: SAM2 renumbers residues from 0 and drops the C-terminal OXT",
+            "       atom, so load the trajectory and the cluster representatives",
+            "       with ensemble_output.top.pdb as the topology, not the input PDB.",
+        ],
+        "no_ensemble": " No ensemble found (SAM2 stage did not run or produced no output).",
+        "cryptic_label": " Cryptic residues (aSAM numbering) : ",
+        "numbers_are": " Residue numbers in the ensembles are aSAM's (renumbered consecutively);",
+    },
+    "bioemu2": {
+        "name": "BioEmu2",
+        "heading": "6. ENSEMBLE GENERATION (BioEmu2)",
+        "numbering_note": [
+            " NOTE: the ensemble files use the numbering aSAM writes (chain A, residues",
+            "       counted from 0), so load the trajectory and the cluster",
+            "       representatives with ensemble_output.top.pdb as the topology, not",
+            "       the input PDB. BioEmu2's own output, numbered from 1 and holding",
+            "       every generated frame, is in ensemble_output_bioemu2/.",
+        ],
+        "no_ensemble": " No ensemble found (the BioEmu2 stage did not run or produced no output).",
+        "cryptic_label": " Cryptic residues (0-based number) : ",
+        "numbers_are": " Residue numbers in the ensembles count from 0 along the chain;",
+    },
+}
 
 
 def read_json(path):
@@ -109,9 +148,164 @@ def cluster_meta(workdir):
     return meta
 
 
-def build(workdir, jobname, container):
+def read_settings(path):
+    """KEY=VALUE lines of the launcher's run_settings.txt, or {} if absent."""
+    out = {}
+    try:
+        for line in Path(path).read_text().splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+# What each output file is, and which ones are meant to be used downstream.
+# Matched against the path relative to the job directory; first match wins.
+FILE_NOTES = [
+    (r"^run_settings\.txt$",            "settings this run used (seed, frames, device, chain)"),
+    (r"^input/alignment\.a3m$",          "the alignment file exactly as given (MSA=...)"),
+    (r"^input/",                         "the local structure file exactly as given"),
+    (r"_raw\.pdb$",                      "the entry as downloaded or given, untouched"),
+    (r"_protein\.pdb$",                  "all chains, standard residues only, waters removed"),
+    (r"_ligands/",                       "one file per ligand/co-solvent taken out of the entry"),
+    (r"_prep\.json$",                    "what curation found: chains, residues, ligands"),
+    (r"_cryptic\.json$",                 "per-residue crypticity score for the whole chain, ranked"),
+    (r"_esm_results\.json$",             "ESM-1v scores for every candidate substitution"),
+    (r"_esm_summary\.csv$",              "the same, one row per position, with the chosen residue"),
+    (r"_manifest\.json$",                "machine-readable record of the run: residues mutated, "
+                                         "chain, device, chain breaks"),
+    (r"^mutate_.*\.log$",                "log of one side-chain build (energies, atoms moved)"),
+    (r"_step\d+\.pdb$",                  "intermediate structure after that many mutations"),
+    (r"_mutant\.pdb$",                   "FINAL MUTANT STRUCTURE (author numbering, heavy atoms)"),
+    (r"^sam2_input\.pdb$",               "the mutant, validated, as handed to {engine}"),
+    (r"^protein\.pdb$",                  "copy of sam2_input.pdb (the name {engine} is run on)"),
+    (r"^wt_start\.pdb$",                 "wt_input.pdb with its missing side chains rebuilt and "
+                                         "relaxed as stage 6 does: what BioEmu2 starts the "
+                                         "wild-type ensemble from"),
+    (r"^wt_input\.pdb$",                 "the wild-type chain, as handed to {engine}"),
+    (r"^ensemble_output\.top\.pdb$",     "MUTANT ENSEMBLE topology: load this with the .dcd"),
+    (r"^ensemble_output\.traj\.dcd$",    "MUTANT ENSEMBLE, all frames"),
+    (r"^wt_ensemble\.top\.pdb$",         "wild-type ensemble topology: load this with the .dcd"),
+    (r"^wt_ensemble\.traj\.dcd$",        "wild-type reference ensemble, all frames"),
+    (r"_bioemu2/samples\.xtc$",          "BioEmu2's own output: EVERY generated frame, unfiltered"),
+    (r"_bioemu2/topology\.cif$",         "topology for samples.xtc (residues numbered from 1)"),
+    (r"_bioemu2/physicality\.json$",     "BioEmu2's geometry check, one entry per generated frame"),
+    (r"_bioemu2/sampling\.json$",        "what was run: seed, batch, alignment, frames kept, fold check"),
+    (r"_bioemu2/alignment\.a3m$",        "the alignment BioEmu2 was given for this ensemble"),
+    (r"_bioemu2/system\.yaml$",          "the BioEmu2 system: sequence and declared disulfides"),
+    (r"cluster_representatives\.dcd$",   "REPRESENTATIVE CONFORMATIONS for ensemble docking"),
+    (r"cluster_representatives\.json$",  "which frame represents each cluster, and its population"),
+    (r"^ensemble_clusters/",             "clustering output (PCA projection, assignments)"),
+    (r"pocket_analysis/mutant_pocket\.csv$",     "per-frame pocket and fold metrics, mutant"),
+    (r"pocket_analysis/wildtype_pocket\.csv$",   "per-frame pocket and fold metrics, wild type"),
+    (r"pocket_analysis/.*_rmsf\.csv$",           "per-residue flexibility (RMSF)"),
+    (r"pocket_analysis/.*_persistence\.csv$",    "how often each residue lines the pocket"),
+    (r"pocket_analysis/pocket_summary\.json$",   "ensemble averages and mutant-vs-wild-type statistics"),
+    (r"pocket_analysis/pocket_report\.txt$",     "the same, as readable text"),
+    (r"pocket_analysis/frames/",                 "one frame and its fpocket output (kept on request)"),
+    (r"^figures/stats_summary\.",       "the statistics table behind the figures"),
+    (r"^figures/",                       "figure"),
+    (r"pocket_analysis/.*\.png$",        "quick-look plot of the pocket volumes"),
+    (r"\.fasta$",                        "sequence of the chain"),
+    (r"_local_report\.txt$|_report\.txt$", "this report"),
+    # Last: any other structure at the top level is the Stage 2 output.
+    (r"^[^/]+\.pdb$",                    "THE SELECTED CHAIN, curated: the wild-type structure "
+                                         "every stage works from"),
+]
+
+
+def note_for(relpath, engine_name="aSAM"):
+    for pattern, note in FILE_NOTES:
+        if re.search(pattern, relpath):
+            return note.replace("{engine}", engine_name)
+    return ""
+
+
+def fold_check_failed(record):
+    """True if the driver recorded that no kept frame is near the input."""
+    return bool(record) and (record.get("rmsd_to_input_A") or {}).get("passed") is False
+
+
+def bioemu2_block(out, title, record, reference):
+    """What one BioEmu2 ensemble was, from the sampling.json the driver wrote.
+    `reference` is True for the wild type: a wild-type ensemble that is not
+    the input fold invalidates the comparison, whereas a mutant that left it
+    may be the result the mutations were chosen to produce."""
+    if not record:
+        out.append(f" {title:<17}: no sampling record (the ensemble was not produced)")
+        return
+    generated, kept = record.get("frames_generated", "?"), record.get("frames_kept", "?")
+    out.append(f" {title}")
+    if record.get("start") == "structure":
+        out.append(f"   started from            : the structure in {record.get('input_pdb', '?')}, "
+                   f"time lag {record.get('lag_ns', '?'):g} ns"
+                   if isinstance(record.get("lag_ns"), (int, float)) else
+                   f"   started from            : the structure in {record.get('input_pdb', '?')}")
+        for gap in record.get("chain_breaks_in_input") or []:
+            # Two numberings meet here, so both are printed: the residue as the
+            # input file names it, and its position in the ensemble files.
+            out.append(f"   chain break closed      : after {gap.get('after_residue_in_input', '?')} "
+                       f"of the input (position {gap.get('after_position', '?')} in the "
+                       f"ensemble files)")
+            out.append(f"                             C-N {gap.get('c_n_distance_A', '?')} A apart "
+                       f"in the starting structure")
+        overlaps = record.get("steric_overlaps_in_start")
+        if overlaps:
+            if overlaps.get("pairs"):
+                out.append(f"   steric overlaps in start: {overlaps['pairs']} pair(s) of heavy atoms of "
+                           f"different residues closer than {overlaps.get('cutoff_A', '?')} A")
+                out.append(f"                             closest {overlaps.get('closest_A', '?')} A "
+                           f"({overlaps.get('closest', '?')})")
+                out.append("                             WARNING: the structure is strained there, "
+                           "and every frame starts from it")
+            else:
+                out.append(f"   steric overlaps in start: none (no heavy atoms of different residues "
+                           f"closer than {overlaps.get('cutoff_A', '?')} A)")
+    else:
+        out.append("   started from            : the sequence alone (coordinates not used)")
+    line = f"   frames generated / kept : {generated} / {kept}"
+    if record.get("physicality_checked"):
+        line += f"   (physicality check: {record.get('physicality_mode', '?')})"
+    else:
+        line += "   (physicality NOT checked: every frame kept)"
+    out.append(line)
+    if record.get("rejection_reasons"):
+        reasons = ", ".join(f"{k}: {v}" for k, v in sorted(record["rejection_reasons"].items()))
+        out.append(f"   rejected for            : {reasons}")
+    msa = record.get("alignment") or {}
+    if msa.get("mode") == "single":
+        out.append("   alignment               : single sequence (no homologs)")
+    elif msa:
+        changed = msa.get("query_substitutions") or []
+        out.append(f"   alignment               : {msa.get('file', '?')}, depth {msa.get('depth', '?')}"
+                   + (f", query row changed at {len(changed)} position(s)" if changed else ""))
+    out.append(f"   seed / batch / steps    : {record.get('seed', '?')} / "
+               f"{record.get('batch_size', '?')} / {record.get('num_steps', '?')}")
+    if record.get("disulfides"):
+        pairs = ", ".join("-".join(f"CYS{n}" for n in d.get("input_residue_numbers", []))
+                          for d in record["disulfides"])
+        out.append(f"   disulfides declared     : {pairs}")
+    fold = record.get("rmsd_to_input_A")
+    if fold:
+        out.append(f"   CA RMSD to the input    : closest frame {fold.get('min', '?')} A, "
+                   f"median {fold.get('median', '?')} A, farthest {fold.get('max', '?')} A")
+        if fold.get("passed") is False and reference:
+            out.append(f"   *** NO FRAME IS WITHIN {fold.get('threshold', '?')} A OF THE INPUT STRUCTURE. ***")
+            out.append("   *** The reference ensemble does not contain the input fold, so the   ***")
+            out.append("   *** comparison in section 7 does not describe this protein.          ***")
+        elif fold.get("passed") is False:
+            out.append(f"   NOTE: no frame is within {fold.get('threshold', '?')} A of the input structure. Either the")
+            out.append("         mutations displaced the fold, or the model did not fold this sequence")
+            out.append("         at all. The wild-type ensemble decides which: if it fails the same")
+            out.append("         check, neither ensemble is this protein.")
+
+
+def build(workdir, jobname, container, ensemble_engine="asam"):
     workdir = Path(workdir)
     out = []
+    words = ENGINES[ensemble_engine]
 
     manifest_files = sorted(workdir.glob("*_manifest.json"))
     manifest = read_json(manifest_files[0]) if manifest_files else {}
@@ -152,15 +346,47 @@ def build(workdir, jobname, container):
     out.append(f" Run started    : {stamp}")
     out.append(f" Report written : {_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     out.append(f" Pipeline       : {mode_label}")
+    if ensemble_engine != "asam":
+        out.append(f" Ensembles      : {words['name']}")
     if container:
         out.append(f" Container      : {container}")
     out.append("")
+
+    # ------------------------------------------------------------ run settings
+    settings = read_settings(workdir / "run_settings.txt")
+    if settings:
+        out.append(head("0. RUN SETTINGS"))
+        out.append(" Everything needed to repeat this run. DEVICE and CHAIN are the")
+        out.append(" values that actually ran, after the GPU probe and chain selection.")
+        out.append("")
+        for key in ("PDB_GIVEN", "CHAIN", "DEVICE", "ENSEMBLE_ENGINE", "BIOEMU_START", "LAG_NS",
+                    "SEED", "FRAMES",
+                    "TEMPERATURE", "BATCH", "MSA_GIVEN", "PHYSICALITY_FILTER", "FOLD_CHECK_MAX",
+                    "TOP", "MODE", "STRATEGY", "MUTATION_SET", "MUTATE_THREADS",
+                    "N_CLUSTERS", "PCA_DIM", "POCKET_MIN_EXPLICIT", "POCKET_MIN_OVERLAP",
+                    "POCKET_MAX_DIST", "POCKET_SPECIFICITY", "CONTAINER", "FROM_ENVIRONMENT"):
+            if key in settings:
+                out.append(f"   {key:<20} = {settings[key]}")
+        out.append("")
 
     # ------------------------------------------------------- target structure
     out.append(head("1. TARGET STRUCTURE"))
     out.append(f" PDB ID                : {pdb_id}")
     out.append(f" Selected chain        : {chain}")
-    out.append(f" Source                : https://files.rcsb.org/download/{pdb_id.upper()}.pdb")
+    given = str(manifest.get("pdb_input") or pdb_id)
+    if "/" in given or given.lower().endswith(".pdb"):
+        out.append(f" Source                : local file ({Path(given).name})")
+    else:
+        out.append(f" Source                : https://files.rcsb.org/download/{pdb_id.upper()}.pdb")
+    breaks = manifest.get("chain_breaks")
+    if breaks:
+        out.append(f" Chain breaks          : {len(breaks)}  (missing residues are NOT modelled)")
+        for b in breaks:
+            out.append(f"     between {b.get('after')} and {b.get('before')}: "
+                       f"C-N {b.get('c_n_distance_A')} A, "
+                       f"{b.get('residues_missing_by_numbering')} residue(s) missing by numbering")
+    elif breaks is not None:
+        out.append(" Chain breaks          : none")
     if prep:
         out.append(f" Chains in entry       : {', '.join(prep.get('chains', [])) or 'n/a'}")
         out.append(f" Protein residues      : {prep.get('n_protein_residues', '?')} (all chains)")
@@ -274,8 +500,7 @@ def build(workdir, jobname, container):
     out.append("")
 
     # ----------------------------------------------------------- mutagenesis
-    # Manifests written before the field existed were all built with MODELLER.
-    engine = manifest.get("mutation_engine", "MODELLER")
+    engine = manifest.get("mutation_engine", "engine not recorded")
     out.append(head(f"4. IN SILICO MUTAGENESIS ({engine})"))
     mode = manifest.get("mode", "?")
     n_scored = manifest.get("n_residues_scored")
@@ -352,10 +577,41 @@ def build(workdir, jobname, container):
     out.append("")
 
     # --------------------------------------------------------------- ensemble
-    out.append(head("6. ENSEMBLE GENERATION (aSAM / SAM2)"))
+    out.append(head(words["heading"]))
     n = ensemble_frames(workdir)
+    reference_not_the_fold = False
+    if ensemble_engine == "bioemu2":
+        # BioEmu2 is given a sequence, not a structure, and frames can be
+        # dropped after generation; both are said here, per ensemble.
+        mutant_record = read_json(workdir / "ensemble_output_bioemu2" / "sampling.json")
+        wt_record = read_json(workdir / "wt_ensemble_bioemu2" / "sampling.json")
+        image = (mutant_record or wt_record or {}).get("image") or {}
+        if image:
+            out.append(f" BioEmu2          : commit {str(image.get('BIOEMU2_COMMIT', '?'))[:12]}, "
+                       f"checkpoint {image.get('BIOEMU2_CHECKPOINT', '?')}, "
+                       f"torch {image.get('BIOEMU2_TORCH', '?')}")
+        starts = {r.get("start", "sequence") for r in (mutant_record, wt_record) if r}
+        if starts == {"structure"}:
+            out.append(" Method           : each frame is an independent sample of where the starting")
+            out.append("                    STRUCTURE could be after the time lag (BioEmu2 propagation).")
+            out.append("                    Nothing is simulated: the lag is an input to the model, and")
+            out.append("                    sets how far the frames spread from the start. The frames")
+            out.append("                    are a set of samples, not a trajectory.")
+        elif starts == {"sequence"}:
+            out.append(" Method           : sampled from the SEQUENCE and the alignment only. BioEmu2")
+            out.append("                    was not given the coordinates of the input structure; they")
+            out.append("                    were used to read the residue order and to find disulfides.")
+        elif starts:
+            out.append(" Method           : *** the two ensembles were started DIFFERENTLY (one from the")
+            out.append("                    structure, one from the sequence). They are not comparable. ***")
+        out.append("")
+        bioemu2_block(out, "MUTANT ensemble", mutant_record, reference=False)
+        bioemu2_block(out, "WILD-TYPE ensemble", wt_record, reference=True)
+        reference_not_the_fold = fold_check_failed(wt_record)
+        out.append("")
     if n is not None:
-        out.append(f" Frames generated : {n}")
+        out.append(f" Frames generated : {n}" if ensemble_engine == "asam"
+                   else f" Frames kept      : {n}   (ensemble_output.traj.dcd)")
         out.append(f" Input structure  : {manifest.get('sam2_input')}")
         out.append(" Files            : ensemble_output.top.pdb, ensemble_output.traj.dcd")
         clusters = cluster_meta(workdir)
@@ -368,22 +624,27 @@ def build(workdir, jobname, container):
         else:
             out.append(" Clusters         : not run (clustering stage failed or was skipped)")
         out.append("")
-        out.append(" NOTE: SAM2 renumbers residues from 0 and drops the C-terminal OXT")
-        out.append("       atom, so load the trajectory and the cluster representatives")
-        out.append("       with ensemble_output.top.pdb as the topology, not the input PDB.")
+        out.extend(words["numbering_note"])
     else:
-        out.append(" No ensemble found (SAM2 stage did not run or produced no output).")
+        out.append(words["no_ensemble"])
     out.append("")
 
     # ------------------------------------------------- pocket quantification
     out.append(head("7. CRYPTIC POCKET QUANTIFICATION"))
+    if reference_not_the_fold:
+        # The numbers that follow look like any other result. Say, right above
+        # them, that they are not one.
+        out.append(" *** READ SECTION 6 FIRST. The wild-type ensemble failed the fold check: no ***")
+        out.append(" *** frame resembles the input structure. Every number below was measured  ***")
+        out.append(" *** on ensembles that are not this protein, and is NOT a result about it.  ***")
+        out.append("")
     pocket = read_json(workdir / "pocket_analysis" / "pocket_summary.json")
     if not pocket:
         out.append(" Not run (Stage 10 was disabled, or it failed).")
     else:
         res = pocket.get("cryptic_residues", [])
-        out.append(f" Cryptic residues (aSAM numbering) : "
-                   f"{', '.join(str(r) for r in res)}")
+        out.append(words["cryptic_label"]
+                   + f"{', '.join(str(r) for r in res)}")
         out.append(f" Detection                         : "
                    f"{'fpocket -P (guided)' if pocket.get('guided') else 'unguided + matching'}")
         out.append(f" fpocket -u                        : "
@@ -452,10 +713,42 @@ def build(workdir, jobname, container):
         out.append("")
 
     # ---------------------------------------------------------------- files
-    out.append(head("8. FILES IN THIS ARCHIVE"))
+    out.append(head("8. WHICH FILE TO USE"))
+    out.append(" To dock against the opened pocket (ensemble docking):")
+    out.append("     ensemble_clusters/clustering/cluster_representatives.dcd")
+    out.append("     with ensemble_output.top.pdb as its topology; populations are in")
+    out.append("     cluster_representatives.json. NOTE these carry the engineered")
+    out.append("     substitutions, not the wild-type sequence.")
+    out.append(" To look at or re-analyse every conformation:")
+    out.append("     ensemble_output.traj.dcd + ensemble_output.top.pdb   (mutant)")
+    out.append("     wt_ensemble.traj.dcd     + wt_ensemble.top.pdb       (wild type)")
+    out.append(" To see whether the pocket opened, and by how much:")
+    out.append("     pocket_analysis/pocket_report.txt, then the figures/ directory")
+    out.append(" To do your own statistics, frame by frame:")
+    out.append("     pocket_analysis/mutant_pocket.csv and wildtype_pocket.csv")
+    out.append(" To see which residues were mutated to what, and why:")
+    out.append("     the *_manifest.json and *_esm_summary.csv files")
+    out.append(" To repeat this run exactly:")
+    out.append("     run_settings.txt")
+    out.append("")
+    out.append(words["numbers_are"])
+    out.append(" numbers in the manifest, the mutant PDB and the ESM tables are the")
+    out.append(" depositors'. pocket_report.txt prints the mapping between the two.")
+    out.append("")
+
+    out.append(head("9. FILES IN THIS ARCHIVE"))
+    kept_frames = 0
     for f in sorted(workdir.rglob("*")):
-        if f.is_file():
-            out.append(f"   {str(f.relative_to(workdir)):<44} {f.stat().st_size:>12,} B")
+        if not f.is_file():
+            continue
+        rel = str(f.relative_to(workdir))
+        if rel.startswith("pocket_analysis/frames/"):
+            kept_frames += 1          # thousands of files; summarized below
+            continue
+        out.append(f"   {rel:<46} {f.stat().st_size:>13,} B  {note_for(rel, words['name'])}")
+    if kept_frames:
+        out.append(f"   pocket_analysis/frames/  ({kept_frames:,} files)"
+                   "    every frame as a PDB, with fpocket's output for it")
     out.append("   (plus this report and the two .fasta files, written afterwards)")
     out.append("")
     out.append(rule("="))
@@ -472,11 +765,14 @@ def main():
     p.add_argument("--container", default=None)
     p.add_argument("--output", default=None,
                    help="Report path (default <workdir>/<jobname>_report.txt)")
+    p.add_argument("--engine", default="asam", choices=sorted(ENGINES),
+                   help="program that generated the ensembles (default: asam, which "
+                        "leaves the report exactly as it has always been)")
     a = p.parse_args()
 
     workdir = Path(a.workdir)
     text, (pdb_id, chain, wt_seq, mut_seq, n_mut, jobname) = build(
-        workdir, a.jobname, a.container)
+        workdir, a.jobname, a.container, a.engine)
 
     # Named after the job, so reports stay identifiable once they are pulled
     # out of their run directories and collected together.

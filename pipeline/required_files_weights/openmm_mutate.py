@@ -2,8 +2,6 @@
 """
 Point mutagenesis for CryptiScan with PDBFixer + OpenMM.
 
-Drop-in replacement for modeller_mutate.py: same arguments, same output file.
-
     python openmm_mutate.py modelname respos restyp chain
 
     Example: python openmm_mutate.py 2wgb 121 ARG A > 2wgb.log
@@ -13,27 +11,28 @@ writes <modelname><restyp><respos>.pdb to the current directory. Chain IDs and
 residue numbers are copied from the input unchanged; Stage 10 maps the mutant
 ensemble back to the wild-type chain by them.
 
-Procedure, mirroring what the MODELLER script did:
+Procedure:
   1. PDBFixer swaps the residue and builds the new side chain from its
-     template. Heavy atoms missing anywhere else are rebuilt as well, as
-     MODELLER's build() did. Missing residues (gaps) are never modelled.
+     template. Heavy atoms missing anywhere else are rebuilt as well. Missing
+     residues (gaps) are never modeled.
   2. Hydrogens are added at pH 7 so the Amber force field can be applied.
   3. Only the side chain of the mutated residue (and of any residue that had
      atoms rebuilt) moves, plus hydrogens. Every other heavy atom, the whole
      backbone included, is held fixed by giving it zero mass.
   4. Minimise, anneal 300 -> 600 -> 300 K, minimise again, in Amber14 with
      GBn2 implicit solvent. The anneal lets the side chain leave the template
-     rotamer; MODELLER did the same by randomising it and running MD.
-  5. Hydrogens are stripped again, so the output is heavy-atom only, like the
-     MODELLER output that clean_structure.py and SAM2 were built around.
+     rotamer.
+  5. Hydrogens are stripped again, so the output is heavy-atom only, which is
+     what clean_structure.py and the ensemble stage expect.
 
-PDBFixer and OpenMM are MIT licensed, so unlike MODELLER they can be shipped
-inside the image and need no licence key.
+PDBFixer and OpenMM are MIT licensed, so both ship inside the image and no
+license key is needed.
 """
 
 import argparse
 import math
 import os
+import random
 import sys
 
 import numpy as np
@@ -53,7 +52,7 @@ ANNEAL_K = (300, 400, 500, 600, 500, 400, 300)
 STEPS_PER_TEMP = 500       # x 1 fs. No constraints: they cannot involve a
 TIMESTEP_FS = 1.0          # massless (frozen) atom, so the step stays short.
 
-# Fixed seed, like MODELLER's rand_seed: rerunning gives the same model.
+# Fixed seed: rerunning gives the same model.
 SEED = 49837
 
 
@@ -91,9 +90,23 @@ def main():
     p.add_argument("restyp", help="target residue, 3-letter code")
     p.add_argument("chain", help="chain ID ('' if the file has none)")
     p.add_argument("--platform", default="CPU",
-                   help="OpenMM platform (default CPU: deterministic, needs no GPU)")
+                   help="OpenMM platform (default CPU: needs no GPU)")
     p.add_argument("--seed", type=int, default=SEED)
+    p.add_argument("--threads", type=int, default=1,
+                   help="CPU platform thread count (default 1). One thread is "
+                        "the only setting found to reproduce: with eight, two "
+                        "runs with identical input and seed on the same "
+                        "machine were measured 1-3 angstroms apart. It is "
+                        "slow, about ten minutes per mutation. Raise it only "
+                        "if you do not need the output to be exactly "
+                        "repeatable.")
     a = p.parse_args()
+
+    # 0 would hand the CPU platform back to its default (OPENMM_CPU_THREADS,
+    # else one thread per core), which is exactly the unrepeatable behavior
+    # --threads exists to remove.
+    if a.threads < 1:
+        p.error("--threads must be >= 1")
 
     restyp = a.restyp.upper()
     if restyp not in STANDARD_AA:
@@ -104,7 +117,38 @@ def main():
     out = f"{a.modelname}{restyp}{a.respos}.pdb"
     log(f"input  {src}")
 
-    fixer = PDBFixer(filename=src)
+    # ---- Reproducibility. Three things are needed, and each was found by
+    # ---- measurement (tests/container/check_stage6_determinism.sh), because
+    # ---- seeding the integrator and PDBFixer, which this script always did,
+    # ---- turned out not to be enough: two runs in the same container put the
+    # ---- same arginine several angstroms apart.
+    #
+    # 1. Seed Python's own generators, before anything else runs. This was the
+    #    cause. OpenMM's Modeller.addHydrogens places every hydrogen at a
+    #    RANDOM position drawn from the global 'random' module and then
+    #    minimizes. Nothing seeded that generator, so each run began from
+    #    different hydrogens, and since every hydrogen is mobile in the anneal
+    #    below, each run ended in a different rotamer. With one thread and the
+    #    platform pinned but this line absent, repeated runs still differed by
+    #    2-4 A; with it, they are identical to the last bit.
+    random.seed(a.seed)
+    np.random.seed(a.seed)
+
+    # 2. One thread. With every seed in place, two 8-thread runs on the same
+    #    machine still differ by 1-3 A, and OpenMM's DeterministicForces
+    #    property does not change that. One thread is the only setting found
+    #    to reproduce. It costs time: about ten minutes per mutation.
+    #
+    # 3. One platform for every step, chosen here and handed to PDBFixer.
+    #    PDBFixer builds the side chain and places hydrogens in contexts of
+    #    its own, and left to itself takes the fastest platform it can see:
+    #    CUDA when the GPU is bound into the container, CPU when it is not.
+    #    Pinning only the anneal would leave the build host-dependent.
+    platform = openmm.Platform.getPlatformByName(a.platform)
+    if a.platform == "CPU":
+        platform.setPropertyDefaultValue("Threads", str(a.threads))
+
+    fixer = PDBFixer(filename=src, platform=platform)
     target = find_residue(fixer.topology, a.chain, a.respos)
     wt, target_key = target.name, res_key(target)
 
@@ -160,7 +204,7 @@ def main():
     integrator = openmm.LangevinMiddleIntegrator(
         ANNEAL_K[0] * unit.kelvin, 1.0 / unit.picosecond, TIMESTEP_FS * unit.femtosecond)
     integrator.setRandomNumberSeed(a.seed)
-    platform = openmm.Platform.getPlatformByName(a.platform)
+    # Same platform object PDBFixer was given above, already pinned.
     sim = app.Simulation(top, system, integrator, platform)
     sim.context.setPositions(fixer.positions)
     start = sim.context.getState(getPositions=True).getPositions(asNumpy=True)
@@ -192,7 +236,9 @@ def main():
     log(f"max displacement of fixed atoms: {drift:.2e} A")
 
     # --- 5. strip hydrogens and write -------------------------------------
-    # openmm.app.Modeller is OpenMM's topology editor, unrelated to MODELLER.
+    # app.Modeller is OpenMM's own topology editor, a class inside the
+    # MIT-licensed OpenMM package. It is not the MODELLER homology-modeling
+    # program, which this pipeline neither uses nor ships.
     edit = app.Modeller(top, sim.context.getState(getPositions=True).getPositions())
     edit.delete([at for at in edit.topology.atoms()
                  if at.element == app.element.hydrogen])

@@ -59,47 +59,64 @@ C_GRID = "#E8EAEE"
 SURF   = "#FFFFFF"
 BAND   = "#EDEFF3"      # "negligible" shading
 
+# Type scale. save() rescales each figure so the file it writes is exactly
+# as wide as the column it is placed in, which makes a point set here a point
+# on the printed page. The smallest label must therefore be >= 12 pt. The
+# drawing was laid out with a 6 pt floor, so every size is scaled by the ratio
+# and the panels are made taller by HSCALE to give the larger type the room it
+# needs. Keeping one factor rather than retuning each size by hand preserves
+# the relative hierarchy (ticks < labels < titles < panel letters).
+# check_figure_type.py beside the manuscript measures the printed result.
+FS = 2.0                  # 6 pt floor -> 12 pt floor
+HSCALE = 1.70             # panel height, so bigger type does not crowd data
+
+
+def fs(pt):
+    """A size from the original layout, on the new scale."""
+    return round(pt * FS, 1)
+
+
 mpl.rcParams.update({
     "figure.dpi": 150,
     "savefig.dpi": 600,
     "savefig.bbox": "tight",
-    "savefig.pad_inches": 0.02,
+    "savefig.pad_inches": 0.06,
     "pdf.fonttype": 42,          # editable text in Illustrator / Inkscape
     "ps.fonttype": 42,
     "font.family": "sans-serif",
     "font.sans-serif": ["Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"],
-    "font.size": 7.5,
-    "axes.titlesize": 8,
-    "axes.labelsize": 8,
+    "font.size": fs(7.5),
+    "axes.titlesize": fs(8),
+    "axes.labelsize": fs(8),
     "axes.labelcolor": C_INK,
     "axes.edgecolor": C_LINE,
-    "axes.linewidth": 0.6,
+    "axes.linewidth": 0.9,
     "axes.facecolor": SURF,
     "figure.facecolor": SURF,
     "axes.spines.top": False,
     "axes.spines.right": False,
     "axes.labelpad": 3.0,
-    "xtick.labelsize": 7,
-    "ytick.labelsize": 7,
+    "xtick.labelsize": fs(7),
+    "ytick.labelsize": fs(7),
     "xtick.color": C_SUB,
     "ytick.color": C_SUB,
-    "xtick.major.width": 0.6,
-    "ytick.major.width": 0.6,
-    "xtick.major.size": 3,
-    "ytick.major.size": 3,
+    "xtick.major.width": 0.9,
+    "ytick.major.width": 0.9,
+    "xtick.major.size": 4.5,
+    "ytick.major.size": 4.5,
     "xtick.minor.size": 1.6,
     "ytick.minor.size": 1.6,
     "xtick.minor.width": 0.5,
     "ytick.minor.width": 0.5,
     "legend.frameon": False,
-    "legend.fontsize": 7,
+    "legend.fontsize": fs(7),
     "legend.handlelength": 1.1,
     "legend.handletextpad": 0.5,
     "legend.labelspacing": 0.3,
-    "lines.linewidth": 1.3,
+    "lines.linewidth": 1.8,
     "lines.solid_capstyle": "round",
     "grid.color": C_GRID,
-    "grid.linewidth": 0.5,
+    "grid.linewidth": 0.7,
     "mathtext.fontset": "dejavusans",
 })
 
@@ -108,17 +125,69 @@ SINGLE = 88 * MM          # single journal column
 ONEHALF = 130 * MM
 DOUBLE = 180 * MM         # full width
 
+# The width each figure is included at, in points, set from the command line.
+# A figure drawn N wide and placed at M is scaled by M/N, so without this the
+# type the reader sees is not the type set above. Defaults are the two-column
+# \textwidth of the article class and the \textwidth of the supplement.
+W_MAIN = 522.0
+W_SUPP = 455.0
+
+
+# Author numbering. The generative model renumbers the chain from zero, so
+# every per-residue table downstream of it is written in that internal index
+# while the manuscript, the input file and the mutation names all use the
+# numbering of the deposited model. Reading the curated chain back gives the
+# map, so the residue axes can be labelled the way the reader counts. Without
+# a structure the figures stay in the internal index, as before.
+def author_numbering(pdb):
+    """{internal index: author residue number} from the curated chain.
+
+    The model is handed residues in file order and numbers them 0..N-1, so
+    position in the file is the map. Insertion codes make a residue distinct,
+    which is why the key carries one.
+    """
+    if not pdb:
+        return None
+    pdb = Path(pdb)
+    if not pdb.is_file():
+        print(f"  [warn] {pdb} not found; residue axes stay in internal "
+              f"numbering")
+        return None
+    seen, order = set(), []
+    for line in pdb.read_text().splitlines():
+        if not line.startswith(("ATOM  ", "HETATM")):
+            continue
+        key = (line[21], line[22:27])
+        if key in seen:
+            continue
+        seen.add(key)
+        order.append(line[22:27].strip())
+    if not order:
+        print(f"  [warn] no residues in {pdb.name}; residue axes stay in "
+              f"internal numbering")
+        return None
+    print(f"  author numbering from {pdb.name}: {len(order)} residues, "
+          f"{order[0]} to {order[-1]}")
+    return {i: n for i, n in enumerate(order)}
+
+
+def renum(amap, i, default=None):
+    """One internal index as the reader counts it."""
+    if amap is None:
+        return str(int(i))
+    return amap.get(int(i), default if default is not None else str(int(i)))
+
 
 def panel_label(ax, letter, dx=-0.16, dy=1.06):
     """Bold panel letter set outside the axes, journal style."""
-    ax.text(dx, dy, letter, transform=ax.transAxes, fontsize=9.5,
+    ax.text(dx, dy, letter, transform=ax.transAxes, fontsize=fs(9.5),
             fontweight="bold", va="top", ha="left", color=C_INK)
 
 
 def fig_label(fig, x, y, letter):
     """Panel letter in FIGURE coordinates. Axes-relative placement fails on a
     panel whose tick labels are long -- the letter lands in its neighbour."""
-    fig.text(x, y, letter, fontsize=9.5, fontweight="bold", va="top",
+    fig.text(x, y, letter, fontsize=fs(9.5), fontweight="bold", va="top",
              ha="left", color=C_INK)
 
 
@@ -133,9 +202,10 @@ def tidy(ax, grid="y", minor=True):
         ax.yaxis.set_minor_locator(AutoMinorLocator(2))
 
 
-def note(ax, text, xy=(0.97, 0.97), ha="right", va="top", size=6.8):
+def note(ax, text, xy=(0.97, 0.97), ha="right", va="top", size=None):
     """Statistics block with a soft backing so it never fights the data."""
-    ax.text(*xy, text, transform=ax.transAxes, ha=ha, va=va, fontsize=size,
+    ax.text(*xy, text, transform=ax.transAxes, ha=ha, va=va,
+            fontsize=fs(6.8) if size is None else size,
             color=C_INK, linespacing=1.45,
             bbox=dict(boxstyle="round,pad=0.42", fc=SURF, ec=C_GRID, lw=0.5,
                       alpha=0.93))
@@ -221,7 +291,7 @@ def detection_ok(df):
 # ---------------------------------------------------------------------------
 # FIGURE 2 -- main text
 # ---------------------------------------------------------------------------
-def fig_main(mut, wt, outdir, label):
+def fig_main(mut, wt, outdir, label, width_pt=None):
     a = mut["cryptic_sasa_A2"].dropna().values
     b = wt["cryptic_sasa_A2"].dropna().values
     have_vol = detection_ok(mut) and detection_ok(wt)
@@ -231,17 +301,29 @@ def fig_main(mut, wt, outdir, label):
     # deserve a distribution panel, so the figure becomes 2x2. Without it
     # the old 1x3 layout is kept, with the ECDF standing in for volume.
     if have_vol:
-        fig = plt.figure(figsize=(DOUBLE, 104 * MM))
-        gs = fig.add_gridspec(2, 2, width_ratios=[1.0, 1.0],
-                              height_ratios=[1.0, 1.0],
-                              wspace=0.30, hspace=0.52,
-                              left=0.075, right=0.985,
-                              top=0.92, bottom=0.085)
-        slots = [gs[0, 0], gs[0, 1], gs[1, 0], gs[1, 1]]
+        # Height is set against the width the figure is placed at. Type is
+        # fixed in points while the panels scale with the canvas, so a figure
+        # bound for the narrower supplement column needs proportionally more
+        # height to hold the same labels without crowding.
+        stretch = max(1.0, 522.0 / max(width_pt or 522.0, 1.0))
+        fig = plt.figure(figsize=(DOUBLE, 104 * HSCALE * stretch * MM))
+        # Two rows, two gutters. Panel (d) carries its metric names as y tick
+        # labels and they are long, so the lower gutter has to clear the
+        # longest of them at this type size. Giving the top row the same
+        # gutter would squeeze (a) and (b) until their axis labels overran
+        # the panel, so the rows are laid out separately and (c) is given the
+        # extra width its axis label needs.
+        outer = fig.add_gridspec(2, 1, hspace=0.52,
+                                 left=0.075, right=0.985,
+                                 top=0.92, bottom=0.085)
+        g_top = outer[0].subgridspec(1, 2, wspace=0.34 * FS)
+        g_bot = outer[1].subgridspec(1, 2, width_ratios=[1.28, 1.0],
+                                     wspace=0.34 * FS)
+        slots = [g_top[0], g_top[1], g_bot[0], g_bot[1]]
     else:
-        fig = plt.figure(figsize=(DOUBLE, 58 * MM))
+        fig = plt.figure(figsize=(DOUBLE, 58 * HSCALE * MM))
         gs = fig.add_gridspec(1, 3, width_ratios=[1.25, 1.0, 1.15],
-                              wspace=0.42, left=0.055, right=0.995,
+                              wspace=0.42 * FS, left=0.055, right=0.995,
                               top=0.88, bottom=0.17)
         slots = [gs[0], gs[1], gs[2]]
 
@@ -271,9 +353,15 @@ def fig_main(mut, wt, outdir, label):
                 arrowprops=dict(arrowstyle="-|>", color=C_INK, lw=0.9,
                                 shrinkA=0, shrinkB=0, mutation_scale=8),
                 zorder=6)
-    ax.text((a.mean() + b.mean()) / 2, ymax * 1.10,
+    # Centred on the span, the label runs into the y axis when both means sit
+    # near the left of the panel, which is what a weakly shifted target looks
+    # like. Hold it clear of the axis.
+    x0, x1 = ax.get_xlim()
+    dx = min(max((a.mean() + b.mean()) / 2, x0 + 0.26 * (x1 - x0)),
+             x1 - 0.12 * (x1 - x0))
+    ax.text(dx, ymax * 1.10,
             rf"$\Delta = {a.mean()-b.mean():+.1f}\,\mathrm{{\AA}}^2$",
-            ha="center", va="bottom", fontsize=7, color=C_INK, zorder=6)
+            ha="center", va="bottom", fontsize=fs(7), color=C_INK, zorder=6)
 
     ax.set_xlabel(r"cryptic-site SASA  ($\mathrm{\AA}^2$)")
     ax.set_ylabel("probability density")
@@ -302,13 +390,17 @@ def fig_main(mut, wt, outdir, label):
         fo_m = float((mut["status"] == "open").mean())
         fo_w = float((wt["status"] == "open").mean())
         ax.set_ylim(0, vy * 1.30)
-        ax.text(0.97, 0.96,
+        # The legend sits in the opposite corner. At this type size the two
+        # blocks meet across the top of the panel, so the open-frame figures
+        # are dropped below the legend's two rows. The right-hand side of
+        # this distribution is sparse, so nothing is covered.
+        ax.text(0.97, 0.64,
                 f"open frames\nmutant {fo_m:.0%}\nwild type {fo_w:.0%}",
-                transform=ax.transAxes, ha="right", va="top", fontsize=6.6,
+                transform=ax.transAxes, ha="right", va="top", fontsize=fs(6.6),
                 color=C_INK, linespacing=1.45)
-        ax.set_xlabel(r"cryptic-pocket volume  ($\mathrm{\AA}^3$)")
+        ax.set_xlabel(r"pocket volume  ($\mathrm{\AA}^3$)")
         ax.set_ylabel("probability density")
-        ax.legend(loc="upper left", fontsize=6.6)
+        ax.legend(loc="upper left", fontsize=fs(6.6))
         tidy(ax)
 
     # ---- ECDF -- makes the KS separation visible ------------------------
@@ -327,7 +419,7 @@ def fig_main(mut, wt, outdir, label):
     ax.plot([xs[k]] * 2, [fa[k], fb[k]], "o", ms=3.0, color=C_INK, zorder=6)
     ax.annotate(rf"$D = {abs(fa[k]-fb[k]):.2f}$",
                 xy=(xs[k], (fa[k] + fb[k]) / 2), xytext=(7, 0),
-                textcoords="offset points", fontsize=7, va="center",
+                textcoords="offset points", fontsize=fs(7), va="center",
                 color=C_INK, zorder=6)
 
     ax.set_xlabel(r"cryptic-site SASA  ($\mathrm{\AA}^2$)")
@@ -356,7 +448,7 @@ def fig_main(mut, wt, outdir, label):
             # would mix "how often is it open" into "how good is it when it
             # is open", and those are separate questions -- the open
             # fractions are already on panel (b).
-            ("druggability (open frames)",
+            ("druggability",
              mut.loc[mut["status"] == "open", "drug_score"],
              wt.loc[wt["status"] == "open", "drug_score"], True),
             ("non-cryptic volume", mut["noncryptic_volume_A3"],
@@ -389,14 +481,23 @@ def fig_main(mut, wt, outdir, label):
             tx, ha = d + 0.07, "left"
         else:
             tx, ha = d + 0.07, "left"
-        ax.text(tx, yi, f"{d:+.2f}", ha=ha, va="center",
-                fontsize=6.8, color=C_INK, zorder=5,
+        # A delta of zero to two places is zero; "-0.00" reads as a sign.
+        lab = f"{d:+.2f}"
+        if lab in ("-0.00", "+0.00"):
+            lab = "0.00"
+        ax.text(tx, yi, lab, ha=ha, va="center",
+                fontsize=fs(6.8), color=C_INK, zorder=5,
                 bbox=dict(fc=SURF, ec="none", pad=0.8, alpha=0.85))
     ax.set_yticks(ypos); ax.set_yticklabels(labels)
-    ax.set_xlim(-1.03, 1.03); ax.set_ylim(-0.75, len(labels) - 0.25)
+    # Room below the last row for the band caption, which otherwise prints on
+    # top of that row's value label.
+    ax.set_xlim(-1.03, 1.03); ax.set_ylim(-1.30, len(labels) - 0.25)
+    # Five labelled ticks run together across this panel at 12 pt, so the
+    # half steps keep their gridline and lose their label.
     ax.set_xticks([-1, -0.5, 0, 0.5, 1])
-    ax.set_xlabel(r"Cliff's $\delta$   (mutant $-$ wild type)")
-    ax.text(0, -0.70, "negligible", ha="center", va="bottom", fontsize=6.3,
+    ax.set_xticklabels(["$-1$", "", "0", "", "1"])
+    ax.set_xlabel(r"Cliff's $\delta$")
+    ax.text(0, -1.22, "negligible", ha="center", va="bottom", fontsize=fs(6.3),
             color=C_SUB, style="italic")
     ax.xaxis.grid(True, zorder=0); ax.set_axisbelow(True)
     ax.tick_params(axis="y", length=0)
@@ -414,15 +515,15 @@ def fig_main(mut, wt, outdir, label):
         fig_label(fig, xx, yy, ll)
 
     if label:
-        fig.suptitle(label, x=0.012, y=1.035, ha="left", fontsize=8,
+        fig.suptitle(label, x=0.012, y=1.035, ha="left", fontsize=fs(8),
                      fontweight="bold", color=C_INK)
-    save(fig, outdir / "fig2_opening")
+    save(fig, outdir / "fig2_opening", width_pt or W_MAIN)
     if not have_vol:
         print("  note: no cavity data -- volume rows omitted from panel (c)")
 
 
 # ---------------------------------------------------------------------------
-def fig_rmsf(outdir, indir, cryptic):
+def fig_rmsf(outdir, indir, cryptic, amap=None):
     pm, pw = indir / "mutant_rmsf.csv", indir / "wildtype_rmsf.csv"
     if not (pm.is_file() and pw.is_file()):
         print("  [skip] RMSF files not found")
@@ -432,7 +533,7 @@ def fig_rmsf(outdir, indir, cryptic):
     d["diff"] = d.rmsf_A_mut - d.rmsf_A_wt
 
     fig, (a1, a2) = plt.subplots(
-        2, 1, figsize=(DOUBLE, 72 * MM), sharex=True,
+        2, 1, figsize=(DOUBLE, 72 * HSCALE * MM), sharex=True,
         gridspec_kw=dict(height_ratios=[2.5, 1], hspace=0.10,
                          left=0.065, right=0.995, top=0.93, bottom=0.12))
 
@@ -459,10 +560,10 @@ def fig_rmsf(outdir, indir, cryptic):
                 clip_on=False)
         a1.plot([r, r], [hi * 1.02, ty], color=C_SUB, lw=0.4, zorder=4,
                 clip_on=False)
-        a1.text(r, ty, str(r), ha="center", va="bottom", fontsize=6,
-                color=C_SUB, clip_on=False)
+        a1.text(r, ty, renum(amap, r), ha="center", va="bottom",
+                fontsize=fs(6), color=C_SUB, clip_on=False)
     a1.set_ylabel(r"RMSF  ($\mathrm{\AA}$)")
-    a1.legend(loc="upper left", ncol=2, bbox_to_anchor=(0.0, 1.0))
+    a1.legend(loc="lower right", ncol=2, bbox_to_anchor=(1.0, 1.0))
     tidy(a1, minor=False)
     panel_label(a1, "a", dx=-0.055, dy=1.10)
 
@@ -471,13 +572,21 @@ def fig_rmsf(outdir, indir, cryptic):
                     alpha=0.85, lw=0, zorder=3, interpolate=True)
     a2.fill_between(d.resSeq, 0, d["diff"], where=d["diff"] < 0, color=C_WT,
                     alpha=0.85, lw=0, zorder=3, interpolate=True)
-    a2.set_xlabel("residue (internal numbering)")
+    a2.set_xlabel("residue" if amap else "residue (internal numbering)")
     a2.set_ylabel(r"$\Delta$RMSF  ($\mathrm{\AA}$)")
-    a2.xaxis.set_major_locator(MaxNLocator(nbins=14, integer=True))
+    widest = max((len(renum(amap, r)) for r in d.resSeq), default=3)
+    a2.xaxis.set_major_locator(
+        MaxNLocator(nbins=14 if widest <= 3 else 8, integer=True))
+    if amap:
+        # Ticks are chosen on the internal index and then relabelled, so a
+        # numbering gap in the deposited model shows up as a jump in the
+        # labels rather than being silently smoothed over.
+        a2.set_xticks([t for t in a2.get_xticks() if int(t) in amap])
+        a2.set_xticklabels([renum(amap, t) for t in a2.get_xticks()])
     tidy(a2, minor=False)
     panel_label(a2, "b", dx=-0.055, dy=1.22)
 
-    save(fig, outdir / "figS2_rmsf")
+    save(fig, outdir / "figS2_rmsf", W_SUPP)
     top = d.reindex(d["diff"].abs().sort_values(ascending=False).index).head(6)
     print("  largest |dRMSF|: "
           + ", ".join(f"{int(r.resSeq)} ({getattr(r,'diff'):+.2f})"
@@ -490,8 +599,13 @@ def fig_integrity(mut, wt, outdir):
              ("rmsd_A", r"backbone RMSD  ($\mathrm{\AA}$)", "b"),
              ("frac_helix", "helix content  (fraction)", "c"),
              ("frac_sheet", "sheet content  (fraction)", "d")]
-    fig, axes = plt.subplots(1, 4, figsize=(DOUBLE, 46 * MM))
-    fig.subplots_adjust(wspace=0.36, left=0.05, right=0.995, top=0.80, bottom=0.22)
+    # Four panels in one row leaves 45 mm each, which cannot hold an axis
+    # label or the Delta/delta title at this type size -- they ran into their
+    # neighbours. Two rows of two gives each panel the full 90 mm it needs.
+    fig, axgrid = plt.subplots(2, 2, figsize=(DOUBLE, 52 * HSCALE * MM))
+    fig.subplots_adjust(wspace=0.18, hspace=0.95,
+                        left=0.075, right=0.985, top=0.88, bottom=0.11)
+    axes = axgrid.ravel()
     for ax, (col, lab, tag) in zip(axes, specs):
         x = mut[col].dropna().values
         y = wt[col].dropna().values
@@ -501,17 +615,21 @@ def fig_integrity(mut, wt, outdir):
             ax.hist(v, bins=bins, density=True, color=c, alpha=0.5, lw=0, zorder=2)
         d = cliffs_delta(x, y)
         ax.set_xlabel(lab)
-        ax.set_title(rf"$\Delta = {x.mean()-y.mean():+.3f}$   "
-                     rf"$\delta = {d:+.2f}$", fontsize=7.2, color=C_INK, pad=4)
+        dm, dd = f"{x.mean()-y.mean():+.3f}", f"{d:+.2f}"
+        dm = "0.000" if dm in ("-0.000", "+0.000") else dm
+        dd = "0.00" if dd in ("-0.00", "+0.00") else dd
+        ax.set_title(rf"$\Delta = {dm}$   $\delta = {dd}$",
+                     fontsize=fs(7.2), color=C_INK, pad=6)
         ax.set_yticks([])
         ax.spines["left"].set_visible(False)
         tidy(ax, grid="x", minor=False)
         panel_label(ax, tag, dx=-0.10, dy=1.30)
-    axes[0].set_ylabel("density")
+    for ax in (axes[0], axes[2]):
+        ax.set_ylabel("density")
     h = [plt.Rectangle((0, 0), 1, 1, fc=C_WT, alpha=0.5, lw=0),
          plt.Rectangle((0, 0), 1, 1, fc=C_MUT, alpha=0.5, lw=0)]
-    axes[-1].legend(h, ["wild type", "mutant"], loc="upper right")
-    save(fig, outdir / "figS1_integrity")
+    axes[1].legend(h, ["wild type", "mutant"], loc="upper right")
+    save(fig, outdir / "figS1_integrity", W_SUPP)
 
 
 # ---------------------------------------------------------------------------
@@ -521,32 +639,36 @@ def fig_clusters(path, outdir):
         return
     recs = sorted(json.loads(Path(path).read_text()), key=lambda r: -r["size"])
     total = sum(r["size"] for r in recs)
-    fig, ax = plt.subplots(figsize=(ONEHALF, 50 * MM))
+    fig, ax = plt.subplots(figsize=(DOUBLE, 50 * HSCALE * MM))
     fig.subplots_adjust(left=0.10, right=0.99, top=0.90, bottom=0.20)
     x = np.arange(len(recs))
     sizes = [r["size"] for r in recs]
     ax.bar(x, sizes, 0.70, color=C_WT, zorder=3, lw=0)
+    # Ten bars share 180 mm, so a horizontal "12.7%" above each one is wider
+    # than its slot and neighbouring labels ran together. Set upright, like
+    # the frame labels inside the bars, they clear each other at any count.
     for xi, r in zip(x, recs):
-        ax.text(xi, r["size"] + total * 0.004, f"{100*r['size']/total:.1f}%",
-                ha="center", va="bottom", fontsize=6.6, color=C_INK)
-        if r["size"] > 0.33 * sizes[0]:
-            ax.text(xi, r["size"] * 0.5, f"frame {r['ensemble_frame']}",
-                    rotation=90, ha="center", va="center", fontsize=6,
+        ax.text(xi, r["size"] + total * 0.006, f"{100*r['size']/total:.1f}%",
+                rotation=90, ha="center", va="bottom", fontsize=fs(6.6),
+                color=C_INK)
+        if r["size"] > 0.55 * sizes[0]:
+            ax.text(xi, r["size"] * 0.52, f"frame {r['ensemble_frame']}",
+                    rotation=90, ha="center", va="center", fontsize=fs(6),
                     color=SURF)
     ax.set_xticks(x); ax.set_xticklabels([r["cluster"] for r in recs])
     ax.set_xlabel("cluster, ordered by population")
     ax.set_ylabel("frames")
-    ax.set_ylim(0, max(sizes) * 1.16)
-    ax.set_title(f"{len(recs)} clusters from {total} frames", fontsize=8,
-                 loc="left", color=C_INK, pad=6)
+    ax.set_ylim(0, max(sizes) * 1.50)
+    ax.set_title(f"{len(recs)} clusters from {total} frames", fontsize=fs(8),
+                 loc="left", color=C_INK, pad=10)
     tidy(ax, minor=False)
-    save(fig, outdir / "figS4_clusters")
+    save(fig, outdir / "figS4_clusters", W_SUPP)
     print(f"  {len(recs)} clusters; largest {100*sizes[0]/total:.1f}%, "
           f"smallest {100*sizes[-1]/total:.1f}%")
 
 
 # ---------------------------------------------------------------------------
-def fig_persistence(indir, outdir, top_n=24):
+def fig_persistence(indir, outdir, top_n=24, amap=None):
     frames = {}
     for lab, fn in (("mutant", "mutant_persistence.csv"),
                     ("wild type", "wildtype_persistence.csv")):
@@ -565,8 +687,8 @@ def fig_persistence(indir, outdir, top_n=24):
     if not frames:
         print("  [skip] persistence figure: no cavity data")
         return
-    fig, ax = plt.subplots(figsize=(DOUBLE, 48 * MM))
-    fig.subplots_adjust(left=0.07, right=0.99, top=0.90, bottom=0.26)
+    fig, ax = plt.subplots(figsize=(DOUBLE, 56 * HSCALE * MM))
+    fig.subplots_adjust(left=0.105, right=0.99, top=0.92, bottom=0.26)
     order = None
     for i, (lab, df) in enumerate(frames.items()):
         df = df.sort_values("fraction", ascending=False)
@@ -583,16 +705,35 @@ def fig_persistence(indir, outdir, top_n=24):
                     ax.plot(xi, -0.035, marker="^", ms=3.6, color=C_INK,
                             clip_on=False, zorder=4)
     ax.set_xticks(np.arange(len(order)))
-    ax.set_xticklabels([int(r) for r in order], rotation=90)
+    ax.set_xticklabels([renum(amap, r) for r in order], rotation=90)
     ax.set_xlabel(r"residue;  $\blacktriangle$ = predicted cryptic site")
-    ax.set_ylabel("fraction of frames lining")
+    ax.set_ylabel("fraction of frames\nlining the pocket")
     ax.legend(loc="upper right")
     tidy(ax, minor=False)
-    save(fig, outdir / "figS3_persistence")
+    save(fig, outdir / "figS3_persistence", W_SUPP)
 
 
 # ---------------------------------------------------------------------------
-def save(fig, stem):
+def save(fig, stem, width_pt=None):
+    """Write the PDF and PNG at the width the figure is placed at.
+
+    A tight bounding box grows the canvas past figsize whenever an artist sits
+    outside the axes, so the saved file comes out wider than figsize and the
+    document then scales it down to the column. Type set in points shrinks by
+    that same ratio, which is how a 12 pt label reaches the page at 10. Fitting
+    figsize until the saved width equals the placed width removes the step.
+    Font sizes are fixed in points, so each pass shifts the layout slightly and
+    the fit is iterative; it settles in two or three passes.
+    """
+    if width_pt:
+        target = width_pt / 72.0
+        pad = 2 * mpl.rcParams["savefig.pad_inches"]
+        for _ in range(6):
+            fig.canvas.draw()
+            got = fig.get_tightbbox(fig.canvas.get_renderer()).width + pad
+            if abs(got - target) < 0.003:
+                break
+            fig.set_size_inches(fig.get_size_inches() * (target / got))
     for ext in ("png", "pdf"):
         fig.savefig(f"{stem}.{ext}")
     plt.close(fig)
@@ -626,6 +767,7 @@ def write_stats(rows, outdir):
 
 # ---------------------------------------------------------------------------
 def main():
+    global W_MAIN, W_SUPP
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--indir", default="pocket_analysis")
@@ -637,7 +779,20 @@ def main():
                          "mutant_persistence.csv, whichever Stage 10 wrote.")
     ap.add_argument("--label", default="",
                     help="target name, set as the figure-2 running head")
+    ap.add_argument("--numbering", default=None,
+                    help="curated chain (the .pdb handed to the generative "
+                         "stage). Residue axes are then labelled with the "
+                         "numbering of the deposited model instead of the "
+                         "model's internal 0-based index.")
+    ap.add_argument("--width-main", type=float, default=W_MAIN,
+                    help="width in points that fig2 is placed at "
+                         "(default 522, the two-column text width)")
+    ap.add_argument("--width-supp", type=float, default=W_SUPP,
+                    help="width in points that the figS figures are placed "
+                         "at (default 455, the supplement text width)")
     args = ap.parse_args()
+
+    W_MAIN, W_SUPP = args.width_main, args.width_supp
 
     indir, outdir = Path(args.indir), Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -708,11 +863,12 @@ def main():
     write_stats(rows, outdir)
 
     print("\nFigures")
-    fig_main(mut, wt, outdir, args.label)
-    fig_rmsf(outdir, indir, args.cryptic)
+    amap = author_numbering(args.numbering)
+    fig_main(mut, wt, outdir, args.label, W_MAIN)
+    fig_rmsf(outdir, indir, args.cryptic, amap)
     fig_integrity(mut, wt, outdir)
     fig_clusters(args.clusters, outdir)
-    fig_persistence(indir, outdir)
+    fig_persistence(indir, outdir, amap=amap)
     print(f"\nDone -> {outdir}/")
 
 

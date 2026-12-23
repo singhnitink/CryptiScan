@@ -120,6 +120,34 @@ def resolve_model_dir(model_dir: str) -> str:
     return model_dir
 
 
+def resolve_device(requested):
+    """Pick a device that can actually run, not merely one that is present.
+
+    torch.cuda.is_available() returns True whenever a CUDA device enumerates,
+    including a card whose compute capability this torch build ships no
+    kernels for. Such a card passes every availability check and then fails on
+    the first real kernel launch with 'no kernel image is available for
+    execution' -- several minutes into a stage, after the model has loaded.
+    Launching one tiny kernel here is the only honest test.
+
+    An explicit 'cuda' is taken at face value: if the caller insists, let the
+    failure be visible rather than silently downgrading their run.
+    """
+    if requested and requested != "auto":
+        return requested
+
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return "cpu"
+        (torch.zeros(1, device="cuda") + 1).cpu()
+        return "cuda"
+    except Exception as e:
+        log(f"WARNING: a CUDA device is present but unusable ({e}).")
+        log("         Falling back to CPU. This is slower but correct.")
+        return "cpu"
+
+
 def predict_local(pdb_input: str, chain_id: str, top_n: int, score_type: str, model_dir: str,
                   device: str = None, workdir: Path = None):
     pdb_path = resolve_pdb_file(pdb_input, workdir)
@@ -128,8 +156,7 @@ def predict_local(pdb_input: str, chain_id: str, top_n: int, score_type: str, mo
     sequence, sequence_id, resnames_3 = extract_chain_data(pdb_path, chain_id)
     log(f"Chain {chain_id}: length = {len(sequence)} residues")
 
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = resolve_device(device)
     log(f"Using device: {device}")
 
     resolved_dir = resolve_model_dir(model_dir)
@@ -213,7 +240,8 @@ def main():
     parser.add_argument("--model_dir", default=os.environ.get("PROT_T5_MODEL", "/opt/models/prot_t5_xl_uniref50_full_v2"),
                         help="Path to prot_t5_xl_uniref50_full_v2 directory")
     parser.add_argument("--output", default=None, help="Output JSON path")
-    parser.add_argument("--device", default=None, help="Compute device ('cuda' or 'cpu')")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                        help="Compute device. auto (default) uses the GPU only if it can actually execute a kernel.")
 
     args = parser.parse_args()
 

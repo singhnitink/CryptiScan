@@ -66,18 +66,63 @@ import mdtraj as md
 # ===========================================================================
 # fpocket output parsing
 # ===========================================================================
-def _fpocket_version(fpocket_bin):
-    """Whatever the binary prints. Guided detection behaves differently between
-    releases, so the build that produced a number has to be recorded with it."""
+VERSION_FILE = Path("/opt/pipeline/FPOCKET_VERSION.txt")
+CONDA_FPOCKET = "/opt/conda/envs/analysis/bin/fpocket"
+
+
+def _fpocket_version(fpocket_bin, version_file=VERSION_FILE):
+    """The resolved fpocket build, recorded alongside the numbers it produced.
+
+    NOT the binary's own output. Running fpocket with no arguments prints a
+    banner whose first non-empty line is '***** POCKET HUNTING BEGINS *****',
+    and taking that line is what used to get written to pocket_summary.json as
+    the version. The banner also carries a stale version string of its own, so
+    parsing it harder would not help either. The build recorded at image-build
+    time by conda is the only reliable source."""
+    # The recorded build describes the binary conda installed. If --fpocket
+    # pointed somewhere else, that record says nothing about the program that
+    # actually produced these volumes, and reporting it would be a false
+    # provenance claim -- the opposite of what this field is for.
     try:
-        r = subprocess.run([fpocket_bin], capture_output=True, text=True,
-                           timeout=30)
-        for line in ((r.stdout or "") + (r.stderr or "")).splitlines():
-            if line.strip():
-                return line.strip()[:120]
+        resolved = shutil.which(fpocket_bin) or str(fpocket_bin)
+        if Path(resolved).resolve() != Path(CONDA_FPOCKET).resolve():
+            return f"unidentified build at {resolved}"[:120]
     except Exception:
         pass
+
+    try:
+        if version_file and Path(version_file).is_file():
+            found = _conda_row(Path(version_file).read_text())
+            if found:
+                return found
+    except Exception:
+        pass
+
+    # Fall back to asking conda directly, in case the file was not baked in.
+    try:
+        r = subprocess.run(
+            ["/opt/conda/bin/conda", "list", "-n", "analysis", "^fpocket$"],
+            capture_output=True, text=True, timeout=30)
+        found = _conda_row(r.stdout or "")
+        if found:
+            return found
+    except Exception:
+        pass
+
     return "unknown"
+
+
+def _conda_row(text):
+    """First 'fpocket <version> ...' row in conda list output, or None.
+
+    The shape is checked, not just 'not a comment'. Anything that is not a
+    version row -- the hunting banner above all -- must be rejected outright,
+    because reporting it as a version is the defect this replaces."""
+    for line in text.splitlines():
+        line = line.strip()
+        if re.match(r"^fpocket\s+\d+(\.\d+)+", line):
+            return line[:120]
+    return None
 
 
 def parse_info(info_path):
@@ -141,7 +186,25 @@ def read_target_residues(residues_json):
              f"(manifest) nor 'top_residues' (cryptic prediction).")
 
 
-def map_pdb_to_asam_resids(residues_json, source_pdb, chain, force=False):
+def numbering_words(engine="aSAM"):
+    """How the ensemble's residue numbers are named in what this script prints.
+
+    The numbers themselves never depend on the engine: every ensemble this
+    script reads counts residues from 0 along the chain, which is what aSAM
+    writes and what the BioEmu2 driver reproduces. Only the wording changes,
+    so that a BioEmu2 run is not reported as aSAM's. With the default,
+    "aSAM", every string is the one this script has always printed."""
+    if engine == "aSAM":
+        return {"resid": "aSAM resid", "numbering": "aSAM numbering",
+                "label": " cryptic residues (aSAM numbering) : ",
+                "renumbers": "aSAM renumbers from 0 -- map via sequence position."}
+    return {"resid": "ensemble resid", "numbering": "ensemble numbering, from 0",
+            "label": " cryptic residues (0-based number) : ",
+            "renumbers": f"The {engine} ensemble is numbered from 0 -- map via "
+                         f"sequence position."}
+
+
+def map_pdb_to_asam_resids(residues_json, source_pdb, chain, force=False, engine="aSAM"):
     """Translate the pipeline's cryptic residues into aSAM numbering.
 
     The pipeline reports residues by their ORIGINAL PDB number; aSAM renumbers
@@ -201,9 +264,10 @@ def map_pdb_to_asam_resids(residues_json, source_pdb, chain, force=False):
         if rid in ambiguous:
             flag += "   <-- insertion codes share this number; used the first"
         mapped.append(i)
-        report.append(f"{name}{rid} -> aSAM resid {i}{flag}")
+        report.append(f"{name}{rid} -> {numbering_words(engine)['resid']} {i}{flag}")
 
-    print(f"Cryptic residue mapping  ({Path(source_pdb).name} -> aSAM numbering):")
+    print(f"Cryptic residue mapping  ({Path(source_pdb).name} -> "
+          f"{numbering_words(engine)['numbering']}):")
     for line in report:
         print(f"    {line}")
 
@@ -212,7 +276,7 @@ def map_pdb_to_asam_resids(residues_json, source_pdb, chain, force=False):
         print("  The usual cause is passing the MUTANT structure as --source-pdb.")
         print("  Mapping must use the WILD-TYPE chain (the Stage 2 output,")
         print("  e.g. 1jwp.pdb), whose residue names match the Stage 3 JSON.")
-        print("  MODELLER preserves numbering and residue order, so the")
+        print("  Mutagenesis preserves numbering and residue order, so the")
         print("  wild-type chain maps correctly for both ensembles.")
         print("  Override with --force-mapping only if you are certain.")
         if not force:
@@ -242,6 +306,38 @@ def lining_residues_and_centroid(atm_pdb):
 # ===========================================================================
 # per-frame worker
 # ===========================================================================
+# Where to keep each frame's structure and fpocket output, or None to discard
+# them (the default). Set in every worker by the pool initializer, so it does
+# not depend on how the platform starts worker processes.
+KEEP_FRAMES_DIR = None
+
+
+def _init_worker(keep_dir):
+    global KEEP_FRAMES_DIR
+    KEEP_FRAMES_DIR = keep_dir
+
+
+def _dispose(out_dir, pdb_path):
+    """Finish with one frame's fpocket output: discard it, or -- with
+    --keep-frames -- move it, and the frame it was computed from, into the
+    job directory. A frame for which fpocket found nothing has no output
+    directory; its structure is kept all the same, so every frame is there to
+    look at. Keeping must never cost the analysis: any failure to move falls
+    back to discarding."""
+    out_dir, pdb_path = Path(out_dir), Path(pdb_path)
+    if KEEP_FRAMES_DIR is not None:
+        try:
+            dest = Path(KEEP_FRAMES_DIR)
+            if pdb_path.is_file():
+                shutil.copy(str(pdb_path), str(dest / pdb_path.name))
+            if out_dir.is_dir():
+                shutil.move(str(out_dir), str(dest / out_dir.name))
+            return
+        except Exception:
+            pass
+    shutil.rmtree(out_dir, ignore_errors=True)
+
+
 def analyse_frame(task):
     """Run fpocket on one frame and return descriptors of the cryptic pocket."""
     (idx, pdb_path, cryptic, site_centroid, min_overlap,
@@ -294,7 +390,7 @@ def analyse_frame(task):
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=600, text=True)
     except Exception as exc:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        _dispose(out_dir, pdb_path)
         return {**closed, "status": "fpocket_failed", "volume": np.nan,
                 "n_pockets": n_pockets_unguided,
                 "other_volume": vol_unguided, "error": repr(exc)[:160]}
@@ -309,7 +405,7 @@ def analyse_frame(task):
         msg = (proc.stdout or "") + (proc.stderr or "")
         benign = ("No Pockets Found" in msg or "no pockets found" in msg
                   or "No pocket to reindex" in msg)
-        shutil.rmtree(out_dir, ignore_errors=True)
+        _dispose(out_dir, pdb_path)
         if benign and proc.returncode == 0:
             return {**closed, "n_pockets": n_pockets_unguided,
                     "other_volume": vol_unguided}
@@ -344,7 +440,7 @@ def analyse_frame(task):
             best, best_ov, best_dist, best_lining = pnum, ov, d, resids
 
     if best is None:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        _dispose(out_dir, pdb_path)
         # Every pocket in this frame is a non-cryptic one.
         return {**closed, "n_pockets": n_pockets_unguided,
                 "other_volume": vol_unguided}
@@ -373,13 +469,37 @@ def analyse_frame(task):
         # which residues line the pocket, for the per-residue persistence map
         "lining": sorted(best_lining),
     }
-    shutil.rmtree(out_dir, ignore_errors=True)
+    _dispose(out_dir, pdb_path)
     return result
 
 
 # ===========================================================================
 # global integrity controls
 # ===========================================================================
+def paired_backbone(top, ref_top):
+    """Backbone atoms of two topologies, paired by residue ORDER and atom NAME.
+
+    Returns two equal-length lists of atom indices. The two structures hold
+    the same chain but need not number or order their atoms alike: the input
+    structure keeps the depositors' residue numbers and may lack an atom,
+    while aSAM renumbers from 1. Pairing by position in the chain and by atom
+    name is immune to both; pairing by raw index, which an earlier version
+    did, silently misaligns everything after the first missing atom.
+    Raises ValueError if the two do not hold the same number of residues."""
+    mine, theirs = list(top.residues), list(ref_top.residues)
+    if len(mine) != len(theirs):
+        raise ValueError(f"{len(mine)} residues against {len(theirs)} in the reference")
+    a_idx, b_idx = [], []
+    for ra, rb in zip(mine, theirs):
+        a = {at.name: at.index for at in ra.atoms}
+        b = {at.name: at.index for at in rb.atoms}
+        for name in ("N", "CA", "C", "O"):
+            if name in a and name in b:
+                a_idx.append(a[name])
+                b_idx.append(b[name])
+    return a_idx, b_idx
+
+
 def structural_metrics(traj, cv_a=None, cv_b=None, ref=None):
     """Whole-protein descriptors that answer the obvious objection.
 
@@ -410,10 +530,9 @@ def structural_metrics(traj, cv_a=None, cv_b=None, ref=None):
     # per-trajectory value is kept alongside as rmsd_ownref for comparison.
     out["rmsd_ownref"] = md.rmsd(traj, traj, frame=0, atom_indices=bb) * 10.0
     if ref is not None:
-        rbb = ref.top.select("backbone")
-        n = min(bb.size, rbb.size)
-        out["rmsd"] = md.rmsd(traj, ref, frame=0, atom_indices=bb[:n],
-                              ref_atom_indices=rbb[:n]) * 10.0
+        mine, theirs = paired_backbone(traj.top, ref.top)
+        out["rmsd"] = md.rmsd(traj, ref, frame=0, atom_indices=mine,
+                              ref_atom_indices=theirs) * 10.0
     else:
         out["rmsd"] = out["rmsd_ownref"]
 
@@ -470,7 +589,8 @@ def analyse_ensemble(label, top_pdb, dcd, residues, args, chain="A", ref=None):
     missing = cryptic - set(present)
     if missing:
         sys.exit(f"ERROR [{label}]: residues {sorted(missing)} absent from "
-                 f"{top_pdb}. aSAM renumbers from 0 -- map via sequence position.")
+                 f"{top_pdb}. "
+                 + numbering_words(getattr(args, "engine_label", "aSAM"))["renumbers"])
 
     # Per-frame centroid of the cryptic residues (Angstrom), used to keep the
     # identified pocket physically at the cryptic site.
@@ -533,7 +653,13 @@ def analyse_ensemble(label, top_pdb, dcd, residues, args, chain="A", ref=None):
 
         print(f"[{label}] running fpocket "
               f"({'guided -P' if guide else 'unguided'}, {args.nproc} workers) ...")
-        with Pool(args.nproc) as pool:
+        keep_dir = None
+        if getattr(args, "keep_frames", False):
+            keep_dir = Path(args.outdir) / "frames" / safe_label
+            keep_dir.mkdir(parents=True, exist_ok=True)
+            print(f"[{label}] keeping every frame and its fpocket output in {keep_dir}")
+        with Pool(args.nproc, initializer=_init_worker,
+                  initargs=(str(keep_dir) if keep_dir else None,)) as pool:
             results = pool.map(analyse_frame, tasks, chunksize=8)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -550,17 +676,52 @@ def analyse_ensemble(label, top_pdb, dcd, residues, args, chain="A", ref=None):
     return results, struct
 
 
+def json_safe(obj):
+    """A copy of obj that is valid JSON. Python writes NaN and Infinity as
+    bare words, which no strict JSON parser accepts. A field whose value is
+    not a finite number -- a quantity that was not computed, or a ratio with
+    a zero denominator -- is left out, so a reader sees it as absent rather
+    than as a value it cannot parse. (Readers in this pipeline already treat
+    a missing field as "not available".)"""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(v, (float, np.floating)) and not np.isfinite(v):
+                continue
+            out[k] = json_safe(v)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if isinstance(obj, (float, np.floating)):
+        return None if not np.isfinite(obj) else float(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    return obj
+
+
+def has_cv(results):
+    """True if a collective variable was actually computed. It is optional
+    (--cv-group-a / --cv-group-b); without it every value is NaN."""
+    return any(not np.isnan(r["cv"]) for r in results)
+
+
 def write_csv(results, path):
     cols = ["frame", "status", "volume", "drug_score", "n_alpha", "total_sasa",
             "apolar_sasa", "hydrophobicity", "overlap", "dist", "cryptic_sasa",
             "n_pockets", "other_volume", "rg", "rmsd", "rmsd_ownref",
-            "frac_helix", "frac_sheet", "cv"]
+            "frac_helix", "frac_sheet"]
+    header = ("frame,status,volume_A3,drug_score,n_alpha_spheres,"
+              "pocket_total_sasa,pocket_apolar_sasa,hydrophobicity,"
+              "lining_overlap,centroid_dist_A,cryptic_sasa_A2,"
+              "n_pockets_total,noncryptic_volume_A3,rg_A,rmsd_A,"
+              "rmsd_ownref_A,frac_helix,frac_sheet")
+    # The cv_A column is written only when a collective variable was asked
+    # for. It used to be written always, as a column of "nan" in every row.
+    if has_cv(results):
+        cols.append("cv")
+        header += ",cv_A"
     with open(path, "w") as fh:
-        fh.write("frame,status,volume_A3,drug_score,n_alpha_spheres,"
-                 "pocket_total_sasa,pocket_apolar_sasa,hydrophobicity,"
-                 "lining_overlap,centroid_dist_A,cryptic_sasa_A2,"
-                 "n_pockets_total,noncryptic_volume_A3,rg_A,rmsd_A,"
-                 "rmsd_ownref_A,frac_helix,frac_sheet,cv_A\n")
+        fh.write(header + "\n")
         for r in results:
             fh.write(",".join(
                 f"{r[c]:.3f}" if isinstance(r[c], float) else str(r[c])
@@ -646,7 +807,8 @@ def summarise(results):
         "mean_rmsd": float(np.mean([r["rmsd"] for r in results])),
         "mean_frac_helix": float(np.nanmean([r["frac_helix"] for r in results])),
         "mean_frac_sheet": float(np.nanmean([r["frac_sheet"] for r in results])),
-        "mean_cv": float(np.nanmean([r["cv"] for r in results])),
+        "mean_cv": (float(np.nanmean([r["cv"] for r in results]))
+                    if has_cv(results) else np.nan),
         "_vol_all": vol,
         "_vol_open": openv,
         "_other": np.array([r["other_volume"] for r in results], dtype=float),
@@ -792,6 +954,11 @@ def main():
                     metavar="RESID", help="second CV residue group")
     ap.add_argument("--outdir", default="pocket_analysis")
     ap.add_argument("--chain", default="A", help="chain id in the aSAM PDB")
+    ap.add_argument("--engine-label", default="aSAM", metavar="NAME",
+                    help="program that generated the ensembles, used ONLY in the "
+                         "wording of what is printed (default: aSAM, which leaves "
+                         "every message as it has always been). No number depends "
+                         "on it")
     ap.add_argument("--stride", type=int, default=1,
                     help="use every Nth frame (try 50 for a quick test)")
     ap.add_argument("--min-overlap", type=int, default=2,
@@ -813,7 +980,20 @@ def main():
                          "a general loosening of the surface.")
     ap.add_argument("--no-guided", action="store_true",
                     help="do not pass -P to fpocket (for builds without it)")
+    ap.add_argument("--rmsd-reference", choices=["input", "first-wt-frame"],
+                    default="input",
+                    help="What backbone RMSD is measured from. 'input' (default) "
+                         "is the structure given as --source-pdb, i.e. the chain "
+                         "the ensembles were generated from. 'first-wt-frame' is "
+                         "the first generated wild-type conformation, which is "
+                         "what earlier versions used.")
     ap.add_argument("--nproc", type=int, default=4)
+    ap.add_argument("--keep-frames", action="store_true",
+                    help="Keep every frame as a PDB, with fpocket's output for "
+                         "it (pocket spheres, per-pocket atoms, info file), in "
+                         "<outdir>/frames/<ensemble>/, so individual frames can "
+                         "be opened and inspected. Off by default: for two "
+                         "2000-frame ensembles this is several gigabytes.")
     ap.add_argument("--fpocket", default="fpocket")
     args = ap.parse_args()
 
@@ -829,22 +1009,41 @@ def main():
                      "(the structure handed to aSAM).")
         args.residues = map_pdb_to_asam_resids(args.residues_json,
                                                args.source_pdb, args.chain,
-                                               force=args.force_mapping)
+                                               force=args.force_mapping,
+                                               engine=args.engine_label)
     if not args.residues:
         sys.exit("ERROR: supply --residues, or --residues-json with --source-pdb.")
 
     cryptic_set = set(args.residues)
 
     # One common reference for the backbone-RMSD control, so the mutant and
-    # wild-type values are on the same scale. The wild-type topology is used
-    # when it exists; with no wild type there is nothing to compare against
-    # anyway and each ensemble falls back to its own first frame.
-    ref = None
-    if args.wt_top and Path(args.wt_top).is_file():
+    # wild-type values are on the same scale -- and that reference is the
+    # INPUT STRUCTURE, the chain the ensembles were generated from.
+    #
+    # It used to be the "wild-type topology", wt_ensemble.top.pdb. That file
+    # is not the input: aSAM writes it from the first conformation it
+    # generates (2.6 A of C-alpha RMSD from the input in the deposited
+    # example). Backbone RMSD was therefore being measured from an arbitrary
+    # generated frame, and that frame sat in its own distribution at exactly
+    # zero. --rmsd-reference first-wt-frame restores the old definition, for
+    # comparison with numbers produced before this was corrected.
+    ref, ref_label = None, "each ensemble's own first frame"
+    if args.rmsd_reference == "input" and args.source_pdb \
+            and Path(args.source_pdb).is_file():
+        try:
+            candidate = md.load(args.source_pdb)
+            paired_backbone(md.load(args.mutant_top).top, candidate.top)
+            ref, ref_label = candidate, f"input structure ({Path(args.source_pdb).name})"
+        except Exception as exc:
+            print(f"  WARNING: {args.source_pdb} cannot serve as the RMSD "
+                  f"reference ({exc}); falling back to the first wild-type frame.")
+    if ref is None and args.wt_top and Path(args.wt_top).is_file():
         try:
             ref = md.load(args.wt_top)
+            ref_label = f"first wild-type frame ({Path(args.wt_top).name})"
         except Exception as exc:
             print(f"  (could not load {args.wt_top} as an RMSD reference: {exc})")
+    print(f"Backbone-RMSD reference: {ref_label}")
 
     mut_res, mut_struct = analyse_ensemble("mutant", args.mutant_top,
                                            args.mutant_dcd, args.residues,
@@ -871,8 +1070,8 @@ def main():
     A("=" * 70)
     A(" CRYPTIC POCKET VOLUME  --  CryptiScan Stage 9")
     A("=" * 70)
-    A(f" cryptic residues (aSAM numbering) : "
-      f"{', '.join(str(r) for r in sorted(args.residues))}")
+    A(numbering_words(args.engine_label)["label"]
+      + f"{', '.join(str(r) for r in sorted(args.residues))}")
     A(f" pocket definition                 : "
       f"{'fpocket -P (guided)' if not args.no_guided else 'unguided + matching'}")
     if not args.no_guided:
@@ -945,7 +1144,9 @@ def main():
           f"{comp['delta_noncryptic_volume_A3']:+.1f} A^3")
         A(f"     specificity ratio        : "
           f"{comp['specificity_ratio']:.1f} x   "
-          f"(cryptic change / background change; >5 is clean)")
+          f"(cryptic change / background change)")
+        A("                                There is no accepted threshold for this")
+        A("                                ratio; compare it between runs.")
         A("")
         A("   FOLD INTEGRITY  (is the mutant still folded?)")
         A(f"     delta radius of gyration : {comp['delta_rg_A']:+.2f} A")
@@ -968,7 +1169,7 @@ def main():
     else:
         A("-" * 70)
         A(" No wild-type ensemble supplied, so there is no reference. A volume")
-        A(" on its own carries no meaning -- rerun aSAM on the pre-mutation")
+        A(f" on its own carries no meaning -- rerun {args.engine_label} on the pre-mutation")
         A(" structure and pass --wt-top/--wt-dcd.")
     A("=" * 70)
 
@@ -980,15 +1181,14 @@ def main():
                "guided": not args.no_guided,
                "fpocket_min_explicit_u": args.min_explicit,
                "fpocket_version": _fpocket_version(args.fpocket),
-               "rmsd_reference": ("common (wild-type topology)" if
-                                  (args.wt_top and Path(args.wt_top).is_file())
-                                  else "per-ensemble frame 0"),
+               "rmsd_reference": ref_label,
                "min_overlap": args.min_overlap, "max_dist_A": args.max_dist,
                "mutant": {k: v for k, v in mut.items() if not k.startswith("_")}}
     if wt:
         payload["wildtype"] = {k: v for k, v in wt.items() if not k.startswith("_")}
         payload["comparison"] = comp
-    (outdir / "pocket_summary.json").write_text(json.dumps(payload, indent=2))
+    (outdir / "pocket_summary.json").write_text(
+        json.dumps(json_safe(payload), indent=2, allow_nan=False))
 
     if wt:
         make_plot(wt, mut, outdir / "pocket_volume_comparison.png")

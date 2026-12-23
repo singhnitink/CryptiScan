@@ -2,53 +2,53 @@ CryptiScan -- mutant versus wild type
 ============================================================================
 
 cryptic-site SASA  [A^2]
-   wild type :     80.985 +/- 0.486   (median 79.410, n=2000)
-   mutant    :    204.504 +/- 1.002   (median 200.368, n=2000)
-   delta     :   +123.519
+   wild type :     81.094 +/- 0.498   (median 78.959, n=2000)
+   mutant    :    203.618 +/- 0.953   (median 198.887, n=2000)
+   delta     :   +122.524
    Cliff's d :     +0.993   (large)
-   Mann-Whitney p = 0.000e+00   KS D = 0.959, p = 0.000e+00
+   Mann-Whitney p = 0.000e+00   KS D = 0.961, p = 0.000e+00
 
 radius of gyration  [A]
-   wild type :     17.472 +/- 0.006   (median 17.457, n=2000)
-   mutant    :     17.489 +/- 0.007   (median 17.466, n=2000)
-   delta     :     +0.017
-   Cliff's d :     +0.031   (negligible)
-   Mann-Whitney p = 9.043e-02   KS D = 0.036, p = 1.497e-01
+   wild type :     17.470 +/- 0.006   (median 17.457, n=2000)
+   mutant    :     17.498 +/- 0.006   (median 17.492, n=2000)
+   delta     :     +0.028
+   Cliff's d :     +0.054   (negligible)
+   Mann-Whitney p = 3.197e-03   KS D = 0.050, p = 1.346e-02
 
 backbone RMSD  [A]
-   wild type :      2.955 +/- 0.012   (median 2.914, n=2000)
-   mutant    :      3.034 +/- 0.012   (median 3.013, n=2000)
-   delta     :     +0.079
-   Cliff's d :     +0.094   (negligible)
-   Mann-Whitney p = 2.542e-07   KS D = 0.086, p = 6.245e-07
+   wild type :      2.688 +/- 0.012   (median 2.618, n=2000)
+   mutant    :      2.690 +/- 0.012   (median 2.625, n=2000)
+   delta     :     +0.002
+   Cliff's d :     -0.000   (negligible)
+   Mann-Whitney p = 9.997e-01   KS D = 0.018, p = 8.836e-01
 
 helix content  [fraction]
    wild type :      0.639 +/- 0.001   (median 0.640, n=2000)
-   mutant    :      0.641 +/- 0.001   (median 0.646, n=2000)
+   mutant    :      0.640 +/- 0.001   (median 0.640, n=2000)
    delta     :     +0.002
-   Cliff's d :     +0.037   (negligible)
-   Mann-Whitney p = 4.008e-02   KS D = 0.042, p = 5.872e-02
+   Cliff's d :     +0.030   (negligible)
+   Mann-Whitney p = 9.771e-02   KS D = 0.030, p = 3.101e-01
 
 sheet content  [fraction]
    wild type :      0.005 +/- 0.000   (median 0.000, n=2000)
    mutant    :      0.006 +/- 0.000   (median 0.000, n=2000)
    delta     :     +0.001
-   Cliff's d :     +0.114   (negligible)
-   Mann-Whitney p = 6.862e-13   KS D = 0.118, p = 1.519e-12
+   Cliff's d :     +0.092   (negligible)
+   Mann-Whitney p = 6.559e-09   KS D = 0.099, p = 7.281e-09
 
 cryptic-pocket volume (all frames)  [A^3]
-   wild type :    208.257 +/- 4.470   (median 259.601, n=2000)
-   mutant    :    576.662 +/- 5.166   (median 570.091, n=2000)
-   delta     :   +368.405
-   Cliff's d :     +0.795   (large)
-   Mann-Whitney p = 0.000e+00   KS D = 0.683, p = 0.000e+00
+   wild type :    198.696 +/- 4.508   (median 232.596, n=2000)
+   mutant    :    576.175 +/- 4.999   (median 575.245, n=2000)
+   delta     :   +377.479
+   Cliff's d :     +0.803   (large)
+   Mann-Whitney p = 0.000e+00   KS D = 0.677, p = 0.000e+00
 
 non-cryptic pocket volume  [A^3]
-   wild type :   4640.945 +/- 20.415   (median 4591.419, n=2000)
-   mutant    :   4576.893 +/- 20.192   (median 4567.037, n=2000)
-   delta     :    -64.052
-   Cliff's d :     -0.036   (negligible)
-   Mann-Whitney p = 4.768e-02   KS D = 0.035, p = 1.725e-01
+   wild type :   4639.018 +/- 20.104   (median 4635.766, n=2000)
+   mutant    :   4566.670 +/- 20.358   (median 4536.314, n=2000)
+   delta     :    -72.348
+   Cliff's d :     -0.049   (negligible)
+   Mann-Whitney p = 7.871e-03   KS D = 0.045, p = 3.483e-02
 
 Frames are independent draws from a generative model, not a time
 series: SEM = sigma/sqrt(N) with no block averaging, and two-sample

@@ -6,6 +6,7 @@
 *.sif
 *.simg
 *.sandbox/
+.claude/
 Elsevier_Physics_Open_journal_template/
 # Machine Learning Models & Weights (Large binary files)
 *.pt
@@ -35,6 +36,7 @@ Elsevier_Physics_Open_journal_template/
 asam
 pipeline/required_files_weights/prot_t5_xl_uniref50_full_v2/
 pipeline/required_files_weights/sam2_weights/
+pipeline/required_files_weights/bioemu2_weights/
 pipeline/md_setup
 pipeline/manuscript
 pipeline/pipeline_web.def
@@ -59,7 +61,7 @@ pipeline/1j*
 *.bz2
 *.xz
 *.7z
-
+tests/
 # Excluded Folders & Vendored Tools
 asam/
 ESM-Scan/
@@ -74,7 +76,7 @@ manuscript/
 .env
 .env.*
 *.key
-
+misc/
 # Pipeline & Simulation Outputs
 pipeline_out/
 pipeline/pipeline_out/
@@ -82,6 +84,8 @@ pipeline/pipeline_out/
 # (the .zip archives are already covered by *.zip)
 *_local_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/
 *_web_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/
+# BioEmu2 launcher runs: <jobname>_bioemu_YYYYmmdd_HHMMSS/
+*_bioemu_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]/
 adk_sam/
 test_output*
 ensemble_output*
@@ -111,5 +115,15 @@ htmlcov/
 .DS_Store
 Thumbs.db
 .claude/
-# Old standalone copy kept locally; the pipeline uses pipeline/required_files_weights/modeller_mutate.py
-/modeller_mutate.py
+
+# Internal planning notes; not part of the published repository
+/Plan.md
+/Tasks.md
+
+# Scratch output of the container checks: status files and environment
+# snapshots. (The *.log files there are already covered by *.log.)
+tests/container/logs/
+
+# Files of the sample run that record this machine's absolute paths
+sample_output/run_settings.txt
+sample_output/2wgb_local_report.txt

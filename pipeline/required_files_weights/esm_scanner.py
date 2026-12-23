@@ -29,7 +29,7 @@ Scores will therefore be markedly negative; that is expected, not a failure.
 
 A residue whose wild type is already charged/polar is scored but NOT mutated
 (GLU -> ASP would not open anything). Such residues are reported with
-skip_mutation: true and are excluded from the MODELLER stage.
+skip_mutation: true and are excluded from the mutagenesis stage.
 
 With --n_mutate N, --residues is read as a ranking (best first). The scan walks
 down it, skipping residues as above, and stops once N residues have a mutation,
@@ -122,6 +122,35 @@ def log(msg: str):
     print(f"[ESM-SCAN] {msg}", file=sys.stderr)
 
 
+def resolve_device(requested):
+    """Pick a device that can actually run, not merely one that is present.
+
+    torch.cuda.is_available() is not a sufficient test: a card whose compute
+    capability this torch build ships no kernels for still enumerates, passes
+    the check, and then fails on the first real kernel launch with 'no kernel
+    image is available for execution' -- after the 7 GB model has loaded.
+    Launching one tiny kernel here is the only honest test.
+
+    An explicit 'cuda' is taken at face value: if the caller insists, let the
+    failure be visible rather than silently downgrading their run. Kept
+    identical in behavior to predict_cryptic_local.resolve_device(); the two
+    scripts can run in different interpreters, so each carries its own copy.
+    """
+    if requested and requested != "auto":
+        return requested
+
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return "cpu"
+        (torch.zeros(1, device="cuda") + 1).cpu()
+        return "cuda"
+    except Exception as e:
+        log(f"WARNING: a CUDA device is present but unusable ({e}).")
+        log("         Falling back to CPU. This is slower but correct.")
+        return "cpu"
+
+
 def extract_chain_sequence_from_pdb(pdb_path: str, chain_id: str = "A") -> Tuple[str, Dict[int, int]]:
     """
     Extracts the sequence of a single chain from a PDB file.
@@ -198,9 +227,8 @@ def score_residue_mutations(
         log("This script is meant to run inside the CryptiScan container.")
         sys.exit(1)
 
-    # 1. Device selection (GPU if available, else CPU)
-    if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+    # 1. Device selection.
+    device = resolve_device(device)
     log(f"Using device: {device}")
 
     # 2. Load the ESM-1v model and alphabet
@@ -277,7 +305,7 @@ def score_residue_mutations(
 
         # A wild type that is already charged/polar cannot be usefully swapped
         # for another one -- GLU->ASP will not open anything -- so score it for
-        # the report but do not hand it to MODELLER. An unrestricted set ('all')
+        # the report but do not hand it to mutagenesis. An unrestricted set ('all')
         # always contains the wild type, so the rule cannot apply there.
         wt_in_set = wt_aa1 in selection_set and len(selection_set) < len(ALL_AMINO_ACIDS)
         if wt_in_set:
@@ -362,7 +390,8 @@ def main():
     parser.add_argument("--model_path",
                         default=os.environ.get("ESM_MODEL", "/opt/models/esm1v_t33_650M_UR90S_1.pt"),
                         help="Path to pre-trained ESM-1v model checkpoint")
-    parser.add_argument("--device", default=None, choices=["cuda", "cpu"], help="Compute device (default: auto)")
+    parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                        help="Compute device. auto (default) uses the GPU only if it can actually execute a kernel.")
     parser.add_argument("--mutation_set", default="charged_polar",
                         help="Amino acids the mutation may be chosen from: a preset "
                              "(" + ", ".join(sorted(MUTATION_SETS)) + ") or a custom "

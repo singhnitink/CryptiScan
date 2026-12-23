@@ -15,7 +15,7 @@ Stages:
                               the top cryptic residues to find the best amino acid
                               mutation for each position (highest fitness score).
     5.  openmm_mutate.py    : Build the relaxed 3D mutant structure with PDBFixer +
-                              OpenMM (modeller_mutate.py is still accepted).
+                              OpenMM.
     5b. clean_structure.py  : Validate the mutant for SAM2 -> sam2_input.pdb.
     6.  manifest.json       : Manifest describing the run, ready for the
                               SAM2 / aSAM ensemble stage.
@@ -44,9 +44,14 @@ VALID_AA3 = {
 }
 
 # Recorded in the manifest so the report names the method that built the mutant.
+# Scripts that accept --device. The orchestrator's default scraper,
+# scrape_cryptobank.py, queries a web service and has no such option, so the
+# flag cannot be appended unconditionally: doing so made a run with the
+# orchestrator's own defaults die at Stage 3.
+DEVICE_AWARE = {"predict_cryptic_local.py", "esm_scanner.py"}
+
 MUTATION_ENGINES = {
     "openmm_mutate.py": "PDBFixer + OpenMM",
-    "modeller_mutate.py": "MODELLER",
 }
 
 
@@ -57,13 +62,18 @@ def log(msg):
 # ---------------------------------------------------------------------------
 # STAGE 3: cryptic residue prediction (CryptoBank web or local ProtT5)
 # ---------------------------------------------------------------------------
-def get_cryptic_residues(pdb, chain, top, score_type, workdir, scraper, python_exe):
+def get_cryptic_residues(pdb, chain, top, score_type, workdir, scraper, python_exe,
+                         device="auto"):
     """Queries CryptoBank for crypticity scores and returns the whole chain,
     ranked best first. The full ranking is needed because skipped residues are
     replaced by the next ones down."""
     out_json = workdir / f"{pdb}_{chain}_cryptic.json"
     cmd = [python_exe, str(scraper), "--pdb", pdb, "--chain", chain,
            "--top", str(top), "--score_type", score_type, "--output", str(out_json)]
+    # Without this the scraper picks its own device and there is no way to
+    # override it from the launcher, which is what makes a CPU run impossible.
+    if device and device != "auto" and Path(scraper).name in DEVICE_AWARE:
+        cmd += ["--device", device]
     log(f"Stage 3: cryptic residues -> {out_json.name}")
     log(f"         scraper python: {python_exe}")
     subprocess.run(cmd, check=True)
@@ -79,12 +89,222 @@ def get_cryptic_residues(pdb, chain, top, score_type, workdir, scraper, python_e
 # ---------------------------------------------------------------------------
 # STAGES 1 & 2: fetch, split protein/ligands, then select the chain
 # ---------------------------------------------------------------------------
-def fetch_and_split(pdb, workdir, do_clean, prep_script, prep_python):
+# A peptide bond is 1.33 A. DSSP calls the chain broken when consecutive
+# residues have their C and N more than 2.5 A apart; the same convention is
+# used here so the answer matches what a reader would get from DSSP.
+CHAIN_BREAK_A = 2.5
+
+
+def find_chain_breaks(pdb_file, chain):
+    """Places where consecutive residues of the chain are not bonded.
+
+    Returns a list of dicts, one per break, in chain order. A break means the
+    deposited model is missing residues there. Nothing downstream repairs it:
+    the sequence handed to the language models joins the two flanking residues
+    as if they were neighbors, and the ensemble generator builds a chain in
+    which they are bonded. That may be harmless, but it must not be silent --
+    the residue numbers on either side of a break are reported so the reader
+    can judge how close it sits to the residues being mutated."""
+    residues = []                      # (resseq, icode, resname, {atom: xyz})
+    index = {}
+    try:
+        with open(pdb_file) as fh:
+            for line in fh:
+                if not line.startswith("ATOM") or len(line) < 54:
+                    continue
+                if chain and line[21] != chain:
+                    continue
+                name = line[12:16].strip()
+                if name not in ("N", "C"):
+                    continue
+                key = (int(line[22:26]), line[26].strip())
+                if key not in index:
+                    index[key] = len(residues)
+                    residues.append((key[0], key[1], line[17:20].strip(), {}))
+                residues[index[key]][3].setdefault(
+                    name, (float(line[30:38]), float(line[38:46]), float(line[46:54])))
+    except Exception as e:
+        log(f"  WARNING: could not check chain continuity in {pdb_file}: {e}")
+        return []
+
+    breaks = []
+    for (n1, i1, r1, a1), (n2, i2, r2, a2) in zip(residues, residues[1:]):
+        if "C" not in a1 or "N" not in a2:
+            continue
+        d = sum((x - y) ** 2 for x, y in zip(a1["C"], a2["N"])) ** 0.5
+        if d > CHAIN_BREAK_A:
+            breaks.append({
+                "after": f"{r1}{n1}{i1}", "before": f"{r2}{n2}{i2}",
+                "after_resid": n1, "before_resid": n2,
+                "c_n_distance_A": round(d, 2),
+                "residues_missing_by_numbering": max(n2 - n1 - 1, 0),
+            })
+    return breaks
+
+
+def looks_like_a_path(pdb):
+    """True if --pdb was plainly meant as a file path, not an accession code."""
+    return (os.sep in pdb or "/" in pdb
+            or pdb.lower().endswith((".pdb", ".ent", ".cif")))
+
+
+def pdb_tag_from(pdb):
+    """Short identifier used to build every output name.
+
+    --pdb accepts either an accession code or a path to a local file. The raw
+    value cannot be used for naming: for a local path it is a whole filesystem
+    path, and 'workdir / f"{path}_protein.pdb"' with a leading slash resolves
+    to an ABSOLUTE path, so the outputs land outside the job directory
+    entirely. Strip to the bare stem."""
+    # Test the NAME, not the raw string: '/data/2wgb.pdb/' ends in a slash,
+    # and the launcher's basename drops it, so testing the raw value made the
+    # two derivations disagree.
+    name = Path(pdb).name
+    return name[:-4] if name.lower().endswith(".pdb") else name
+
+
+DEVICE_PROBE = """
+import sys
+try:
+    import torch
+    if not torch.cuda.is_available():
+        sys.exit(1)
+    (torch.zeros(1, device="cuda") + 1).cpu()
+except Exception:
+    sys.exit(1)
+sys.exit(0)
+"""
+
+
+_DEVICE_CACHE = {}
+
+
+def resolve_device(requested, python_exe):
+    """Turn 'auto' into a concrete device for the stage python_exe will run.
+
+    Resolved in the orchestrator rather than left to each sub-script so the
+    manifest can record what actually ran. The probe runs in the interpreter
+    that will do the work -- the crypticity stage and the ESM-1v stage can be
+    given different interpreters, with different torch builds, so each is
+    probed in its own and the answers are cached per interpreter. It launches
+    a real kernel: torch.cuda.is_available() returns True for a card whose
+    compute capability that build ships no kernels for, and the failure then
+    surfaces only after the model has loaded.
+
+    An explicit 'cuda' or 'cpu' is taken at face value."""
+    if requested and requested != "auto":
+        return requested
+    key = str(python_exe)
+    if key in _DEVICE_CACHE:
+        return _DEVICE_CACHE[key]
+    device, reason = "cpu", ""
+    try:
+        r = subprocess.run([python_exe, "-c", DEVICE_PROBE],
+                           capture_output=True, text=True, timeout=300)
+        if r.returncode == 0:
+            device = "cuda"
+        else:
+            reason = (getattr(r, "stderr", "") or "").strip().splitlines()[-1:] or [""]
+            reason = reason[0][:200]
+    except Exception as e:
+        reason = str(e)[:200]
+    if device == "cpu":
+        log(f"Device: no usable GPU for {Path(key).name}; running on CPU."
+            + (f" ({reason})" if reason else ""))
+    _DEVICE_CACHE[key] = device
+    return device
+
+
+def chains_in_pdb(pdb_file):
+    """Chain IDs that carry ATOM records in a PDB file, sorted.
+
+    Column 22 (0-indexed 21). Used as the fallback inventory: Stage 1 has two
+    paths that return before clean_structure.py writes <tag>_prep.json --
+    --no_clean, and reusing an existing <tag>_protein.pdb -- and on those
+    paths the structure itself is the only inventory there is.
+
+    Made to answer the same question prep.json does, so that --chain auto does
+    not depend on which Stage 1 path ran: ATOM records only (a chain holding
+    nothing but ligands or waters is not a candidate), and sorted, as
+    clean_structure.py records them."""
+    seen = set()
+    try:
+        with open(pdb_file) as fh:
+            for line in fh:
+                if line.startswith("ATOM") and len(line) > 21:
+                    cid = line[21].strip()
+                    if cid:
+                        seen.add(cid)
+    except Exception as e:
+        log(f"  WARNING: could not read chains from {pdb_file}: {e}")
+    return sorted(seen)
+
+
+def resolve_chain(chain, workdir, pdb_tag, protein_pdb=None):
+    """Turn --chain auto into a concrete chain ID. Returns the chain, or exits
+    with the list of what the structure actually contains.
+
+    A hard-coded default of 'A' is a convention, not a guarantee: an arbitrary
+    input file need not contain a chain A, and silently analyzing the wrong
+    one is worse than stopping."""
+    prep_json = workdir / f"{pdb_tag.lower()}_prep.json"
+    available, source = [], prep_json.name
+    had_inventory = prep_json.is_file()
+    if had_inventory:
+        try:
+            available = json.loads(prep_json.read_text()).get("chains", []) or []
+        except Exception as e:
+            log(f"  WARNING: could not read {prep_json.name}: {e}")
+            had_inventory = False
+
+    # Stage 1 does not always write prep.json; fall back to the structure --
+    # but ONLY when there is no inventory at all. An inventory that exists and
+    # lists no chains means the input has blank chain IDs, and the protein
+    # file written from it then carries a placeholder ('X') that MDAnalysis
+    # substitutes for a blank. Reading that back would resolve --chain auto
+    # to a chain the input never had, and pass a multi-chain structure with
+    # blank IDs through Stage 2 as if it were one validated chain.
+    if not available and not had_inventory and protein_pdb and Path(protein_pdb).is_file():
+        available = chains_in_pdb(protein_pdb)
+        if available:
+            source = Path(protein_pdb).name
+            log(f"Stage 2: no chain inventory; read chains from {source}")
+
+    if chain != "auto":
+        if available and chain not in available:
+            log(f"ERROR: chain '{chain}' is not in this structure. "
+                f"Available: {', '.join(available)}")
+            sys.exit(1)
+        return chain
+
+    if not available:
+        if had_inventory:
+            log("ERROR: --chain auto, but this structure declares no chain IDs "
+                f"at all ({source} lists none, and none appear in the ATOM "
+                "records). Assign a chain ID before running, or pass --chain "
+                "to name the blank one.")
+        else:
+            log("ERROR: --chain auto, but no chain inventory could be found "
+                f"({source} is absent and no structure was readable). "
+                "Re-run with --chain set explicitly.")
+        sys.exit(1)
+
+    picked = available[0]
+    if len(available) > 1:
+        log(f"Stage 2: no chain requested; using chain {picked} "
+            f"(available: {', '.join(available)}). Pass --chain explicitly to "
+            f"choose a different one.")
+    else:
+        log(f"Stage 2: no chain requested; using the only chain, {picked}.")
+    return picked
+
+
+def fetch_and_split(pdb, pdb_tag, workdir, do_clean, prep_script, prep_python):
     """STAGE 1. Fetches the entry from RCSB and splits it with MDAnalysis into
-    workdir/<pdb>_protein.pdb  (all chains, standard residues) and
-    workdir/<pdb>_ligands/<RES>_<CH><N>.pdb (one file per ligand, any resname).
+    workdir/<tag>_protein.pdb  (all chains, standard residues) and
+    workdir/<tag>_ligands/<RES>_<CH><N>.pdb (one file per ligand, any resname).
     Waters are dropped. Returns the all-chain protein file."""
-    base = pdb.lower()
+    base = pdb_tag.lower()
     protein = workdir / f"{base}_protein.pdb"
     if protein.exists():
         log(f"Stage 1: using existing {protein.name} (not overwriting)")
@@ -95,6 +315,14 @@ def fetch_and_split(pdb, workdir, do_clean, prep_script, prep_python):
     if src.is_file():
         shutil.copy(str(src), str(raw))
         log(f"Stage 1: using local structure {src.name} -> {raw.name}")
+    elif looks_like_a_path(pdb):
+        # Not a file, and not shaped like an accession code either. Without
+        # this the value fell through to the download branch, and a mistyped
+        # path was reported as an RCSB failure for a URL built from the path.
+        log(f"ERROR: structure file not found: {pdb}")
+        log("       --pdb takes an accession code (e.g. 2WGB) or the path to "
+            "an existing .pdb file.")
+        sys.exit(1)
     elif raw.exists():
         log(f"Stage 1: reusing already-downloaded {raw.name}")
     else:
@@ -124,11 +352,11 @@ def fetch_and_split(pdb, workdir, do_clean, prep_script, prep_python):
     return protein
 
 
-def select_chain(protein_all, chain, pdb, workdir, do_clean, prep_script, prep_python):
+def select_chain(protein_all, chain, pdb_tag, workdir, do_clean, prep_script, prep_python):
     """STAGE 2. Reduces the structure to the single chain the user selected and
     validates it (standard residues only, every residue has a CA). This one
     chain is what CryptoBank, ESM-Scan, mutagenesis and SAM2 all operate on."""
-    dest = workdir / f"{pdb.lower()}.pdb"
+    dest = workdir / f"{pdb_tag.lower()}.pdb"
     if dest.exists():
         log(f"Stage 2: using existing {dest.name} (not overwriting)")
         return dest
@@ -191,7 +419,7 @@ def check_numbering(pdb_file, chain, residues):
 # STAGE 4: ESM-Scan mutation scoring (select best mutation per residue)
 # ---------------------------------------------------------------------------
 def run_esm_scan(pdb_file, chain, residues, workdir, esm_script, esm_model, esm_python,
-                 mutation_set="charged_polar", n_mutate=0):
+                 mutation_set="charged_polar", n_mutate=0, device="auto"):
     """
     Uses ESM-Scan to score substitutions at each cryptic position and select the
     highest-scoring one from --mutation_set (charged/polar by default, so the
@@ -217,6 +445,10 @@ def run_esm_scan(pdb_file, chain, residues, workdir, esm_script, esm_model, esm_
         "--output_json", str(out_json),
         "--output_csv", str(out_csv)
     ]
+    # Same reason as Stage 3: the scanner accepts --device but nothing reached
+    # it, so there was no way to run this stage without a GPU.
+    if device and device != "auto" and Path(esm_script).name in DEVICE_AWARE:
+        cmd += ["--device", device]
     log("Stage 4: Running ESM-Scan (predicting best mutation for each residue)...")
     log(f"         Model: {esm_model}")
     log(f"         Mutation set: {mutation_set}")
@@ -275,10 +507,17 @@ def run_esm_scan(pdb_file, chain, residues, workdir, esm_script, esm_model, esm_
 # ---------------------------------------------------------------------------
 # STAGE 5: mutagenesis
 # ---------------------------------------------------------------------------
-def run_mutate(mutate_script, base, respos, restyp, chain, workdir, mutate_python):
-    """Executes the mutagenesis script (openmm_mutate.py or modeller_mutate.py;
-    both take the same arguments) to introduce one mutation and relax its side chain."""
+def run_mutate(mutate_script, base, respos, restyp, chain, workdir, mutate_python,
+               threads=1):
+    """Executes the mutagenesis script (openmm_mutate.py, or a replacement
+    taking the same positional arguments) to introduce one mutation and relax
+    its side chain.
+
+    threads is forwarded to openmm_mutate.py only: one thread is what makes its
+    output reproducible, and a replacement script need not have the option."""
     cmd = [mutate_python, str(mutate_script), base, str(respos), restyp, chain]
+    if Path(mutate_script).name == "openmm_mutate.py":
+        cmd += ["--threads", str(threads)]
     logf = workdir / f"mutate_{restyp}{respos}.log"
     log(f"  mutate {chain}/{respos} -> {restyp}   (log: {logf.name})")
     with open(logf, "w") as lf:
@@ -289,13 +528,14 @@ def run_mutate(mutate_script, base, respos, restyp, chain, workdir, mutate_pytho
     return out
 
 
-def mutate_independent(mutate_script, pdb_base, residues, chain, workdir, mutate_python):
+def mutate_independent(mutate_script, pdb_base, residues, chain, workdir, mutate_python,
+                       threads=1):
     """Builds N separate single-point mutant structures."""
     mutants = []
     for r in residues:
         respos, wt, target_mut = r["resid"], r["resname_3letter"], r["target_mut"]
         out = run_mutate(mutate_script, pdb_base, respos, target_mut, chain,
-                         workdir, mutate_python)
+                         workdir, mutate_python, threads=threads)
         canonical = workdir / f"{pdb_base}_{wt}{respos}{target_mut}.pdb"
         shutil.move(str(out), str(canonical))
         mutants.append({
@@ -311,14 +551,15 @@ def mutate_independent(mutate_script, pdb_base, residues, chain, workdir, mutate
     return mutants
 
 
-def mutate_combined(mutate_script, pdb_base, residues, chain, workdir, mutate_python, n, suffix="esm"):
+def mutate_combined(mutate_script, pdb_base, residues, chain, workdir, mutate_python, n, suffix="esm",
+                    threads=1):
     """Applies ALL mutations sequentially into ONE combined structure."""
     current_base = pdb_base
     applied = []
     for i, r in enumerate(residues, 1):
         respos, wt, target_mut = r["resid"], r["resname_3letter"], r["target_mut"]
         out = run_mutate(mutate_script, current_base, respos, target_mut, chain,
-                         workdir, mutate_python)
+                         workdir, mutate_python, threads=threads)
         rolling = workdir / f"{pdb_base}_step{i}.pdb"
         shutil.move(str(out), str(rolling))
         current_base = rolling.stem
@@ -355,8 +596,21 @@ def main():
     p = argparse.ArgumentParser(
         description="CryptoBank -> ESM-Scan -> mutagenesis pipeline orchestrator",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--pdb", required=True, help="Target PDB code (e.g. 1JWP)")
-    p.add_argument("--chain", default="A", help="Target chain ID (default: A)")
+    p.add_argument("--pdb", required=True,
+                   help="Target PDB accession code (e.g. 2WGB), or a path to a "
+                        "local .pdb file")
+    p.add_argument("--chain", default="auto",
+                   help="Target chain ID, or 'auto' (default) to take the first "
+                        "chain present in the structure. There is no guarantee "
+                        "that a given entry has a chain A, so 'auto' reports "
+                        "which chain it picked and what the alternatives were.")
+    p.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"],
+                   help="Compute device for the two model stages (crypticity "
+                        "and ESM-1v). 'auto' uses the GPU only if it can "
+                        "actually execute a kernel, and falls back to CPU "
+                        "otherwise; torch.cuda.is_available() alone is not a "
+                        "sufficient test, because a card whose architecture "
+                        "this torch build has no kernels for still enumerates.")
     p.add_argument("--top", type=int, default=5,
                    help="Number of cryptic residues to mutate. With the esm strategy, "
                         "residues that are skipped are replaced by the next ones down "
@@ -386,10 +640,8 @@ def main():
     # Scripts & Models
     p.add_argument("--scraper", default="scrape_cryptobank.py")
     p.add_argument("--esm_script", default="esm_scanner.py")
-    # --modeller_* spellings are kept so older launchers still run.
-    p.add_argument("--mutate_script", "--modeller_script", dest="mutate_script",
-                   default="openmm_mutate.py",
-                   help="Mutagenesis script: openmm_mutate.py (default) or modeller_mutate.py")
+    p.add_argument("--mutate_script", default="openmm_mutate.py",
+                   help="Mutagenesis script (default: openmm_mutate.py)")
     p.add_argument("--prep_script", default="clean_structure.py",
                    help="MDAnalysis structure-preparation script")
     p.add_argument("--esm_model",
@@ -402,15 +654,24 @@ def main():
     p.add_argument("--esm_python",
                    default="/opt/conda/bin/python3",
                    help="Python interpreter with torch & esm")
-    p.add_argument("--mutate_python", "--modeller_python", dest="mutate_python",
+    p.add_argument("--mutate_python",
                    default="/opt/conda/envs/mutate/bin/python3",
                    help="Python interpreter for --mutate_script (PDBFixer + OpenMM env)")
     p.add_argument("--prep_python", default="/opt/conda/envs/prep/bin/python3",
                    help="Python interpreter with MDAnalysis (separate conda env)")
     
+    p.add_argument("--mutate_threads", type=int, default=1,
+                   help="CPU threads for the OpenMM mutagenesis stage (default 1). "
+                        "One thread is the only setting that reproduces: with "
+                        "more, two runs with identical inputs give side chains "
+                        "several angstroms apart. It is also slow, roughly ten "
+                        "minutes per mutation; raise this only if you do not "
+                        "need to reproduce the mutant structure exactly.")
     p.add_argument("--check_numbering", action="store_true")
-    p.add_argument("--skip_mutate", "--skip_modeller", dest="skip_mutate", action="store_true")
+    p.add_argument("--skip_mutate", action="store_true")
     args = p.parse_args()
+    if args.mutate_threads < 1:
+        p.error("--mutate_threads must be >= 1")
 
     # Resolve paths
     scraper_path = Path(args.scraper).resolve()
@@ -421,23 +682,58 @@ def main():
     workdir = Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
 
+    # --pdb may be an accession code or a local file path. Everything from here
+    # on names its outputs from the tag, never from the raw value.
+    pdb_tag = pdb_tag_from(args.pdb)
+
+    # Resolve the device up front so the manifest records what actually ran,
+    # rather than the word "auto". Each model stage is probed in the
+    # interpreter that will run it; inside the container they are the same.
+    device_esm = resolve_device(args.device, args.esm_python)
+    args.device = resolve_device(args.device, args.scraper_python)
+
     # Stage 1: fetch from RCSB and split protein / ligands
-    protein_all = fetch_and_split(args.pdb, workdir,
+    protein_all = fetch_and_split(args.pdb, pdb_tag, workdir,
                                   do_clean=not args.no_clean,
                                   prep_script=prep_path,
                                   prep_python=args.prep_python)
 
+    # Resolve --chain auto now that Stage 1 has written the chain inventory.
+    # Done before Stage 2 so that every later stage, and the manifest, record
+    # a concrete chain ID rather than the word "auto".
+    args.chain = resolve_chain(args.chain, workdir, pdb_tag,
+                               protein_pdb=protein_all)
+
     # Stage 2: chain selection. Everything downstream -- CryptoBank, ESM-Scan,
     # mutagenesis and SAM2 -- works on this single chain.
-    pdb_file = select_chain(protein_all, args.chain, args.pdb, workdir,
+    pdb_file = select_chain(protein_all, args.chain, pdb_tag, workdir,
                             do_clean=not args.no_clean,
                             prep_script=prep_path,
                             prep_python=args.prep_python)
     pdb_base = pdb_file.stem
 
+    # Chain continuity. Reported, never repaired: see find_chain_breaks().
+    chain_breaks = find_chain_breaks(pdb_file, args.chain)
+    if chain_breaks:
+        log(f"WARNING: chain {args.chain} has {len(chain_breaks)} break(s) in "
+            f"the deposited model:")
+        for b in chain_breaks:
+            log(f"WARNING:   between {b['after']} and {b['before']}: C-N "
+                f"distance {b['c_n_distance_A']} A, "
+                f"{b['residues_missing_by_numbering']} residue(s) missing by "
+                f"numbering")
+        log("WARNING: the missing residues are NOT modelled. The sequence "
+            "scored by the language models joins the flanking residues as "
+            "neighbors, and the ensemble generator builds them bonded. "
+            "Recorded in the manifest as 'chain_breaks'.")
+    else:
+        log(f"Stage 2: chain {args.chain} is continuous (no C-N distance over "
+            f"{CHAIN_BREAK_A} A)")
+
     # Stage 3: CryptoBank / local ProtT5 on the selected chain
-    ranked = get_cryptic_residues(args.pdb, args.chain, args.top, args.score_type,
-                                  workdir, scraper_path, args.scraper_python)
+    ranked = get_cryptic_residues(pdb_tag, args.chain, args.top, args.score_type,
+                                  workdir, scraper_path, args.scraper_python,
+                                  device=args.device)
     if not ranked:
         log("No cryptic residues returned; stopping.")
         sys.exit(1)
@@ -454,7 +750,8 @@ def main():
         else:
             residues = run_esm_scan(pdb_file, args.chain, ranked, workdir,
                                     esm_script_path, args.esm_model, args.esm_python,
-                                    mutation_set=args.mutation_set, n_mutate=args.top)
+                                    mutation_set=args.mutation_set, n_mutate=args.top,
+                                    device=device_esm)
             suffix = "esm"
     else:
         mutate_to = args.mutate_to.upper()
@@ -497,10 +794,12 @@ def main():
         if args.mode == "combined":
             mutants = mutate_combined(mutate_path, pdb_base, to_mutate,
                                       args.chain, workdir, args.mutate_python,
-                                      len(to_mutate), suffix=suffix)
+                                      len(to_mutate), suffix=suffix,
+                                      threads=args.mutate_threads)
         else:
             mutants = mutate_independent(mutate_path, pdb_base, to_mutate,
-                                         args.chain, workdir, args.mutate_python)
+                                         args.chain, workdir, args.mutate_python,
+                                         threads=args.mutate_threads)
     else:
         log("Stage 5: skipped (--skip_mutate)")
 
@@ -518,8 +817,13 @@ def main():
 
     # Write final manifest
     manifest = {
-        "pdb": args.pdb,
-        "chain": args.chain,
+        "pdb": pdb_tag,
+        "pdb_input": args.pdb,          # the raw --pdb value: a code, or a path
+        "chain": args.chain,            # always concrete, never "auto"
+        "device": args.device,          # crypticity stage; concrete, never "auto"
+        "device_esm": device_esm,       # ESM-1v stage
+        "mutate_threads": args.mutate_threads,
+        "chain_breaks": chain_breaks,   # [] when the chain is continuous
         "mode": args.mode,
         "mutation_engine": engine,
         "strategy": args.strategy,
@@ -538,9 +842,9 @@ def main():
         "cryptic_residues": residues,
         "mutants": mutants,
         "sam2_input": sam2_input.name if sam2_input else None,
-        "next_stage": "ensemble generation (aSAM / BioEmu)",
+        "next_stage": "ensemble generation (aSAM)",
     }
-    manifest_path = workdir / f"{args.pdb}_manifest.json"
+    manifest_path = workdir / f"{pdb_tag}_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2))
     log(f"Wrote manifest -> {manifest_path}")
     print(json.dumps(manifest, indent=2))

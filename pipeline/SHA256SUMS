@@ -1,0 +1,32 @@
+# SHA-256 of every model weight file download_weights.sh fetches.
+# Paths are relative to required_files_weights/.
+#
+# These are the exact files the published container image was built from and
+# that produced the results in the paper. They are recorded so that a
+# download can be checked for truncation or corruption, which is the failure
+# this guards against; they are not a signature from the upstream providers,
+# whose canonical sources are listed in download_weights.sh and THIRD_PARTY.md.
+#
+# Verify by hand from the pipeline/ directory:
+#     ( cd required_files_weights && sha256sum -c ../SHA256SUMS )
+#
+9519ee60f1cddad3c101afb1f42612499e188534969c3f682e94850870f70433  esm1v_t33_650M_UR90S_1.pt
+8a9fbcd82de95fc796a9474b0355b2a20952fe5329daa7c5ad2912df3462d668  prot_t5_xl_uniref50_full_v2/model.safetensors
+64d44ac3e046adf07214902ae0347bd6eaef0548000824e5674351de05cbced8  prot_t5_xl_uniref50_full_v2/cpt.pth
+74da7b4afcde53faa570114b530c726135bdfcdb813dec3abfb27f9d44db7324  prot_t5_xl_uniref50_full_v2/spiece.model
+97a252d48d11df51a69fd17a2fd29ec762a7b7f007021bdd1059ee9615614625  prot_t5_xl_uniref50_full_v2/config.json
+007a5d1675f05df316c83813d5324904a3841db75a3e0ac684ec76ec1f4ef925  prot_t5_xl_uniref50_full_v2/tokenizer_config.json
+7a1985a994c41886db38c719d2a3d2f40606663cc19d7c5d6a85d349320e06d2  prot_t5_xl_uniref50_full_v2/special_tokens_map.json
+3893cf0a0185c9f84d45e39ace998d9a3f1103714361b61b715237123671a99f  prot_t5_xl_uniref50_full_v2/added_tokens.json
+3d4604c3a992c41f51f045a34ce0bede68eaed3aeb9dae87cb0922c28d0ceac0  sam2_weights/weights/mdcath_1.0/enc_std_scaler.pt
+ce9b7f6a7eab9607048ec3efbfde09e5906338158252d067637564599fbbfb29  sam2_weights/weights/mdcath_1.0/nn.dec.pt
+23d2d641c972d463663173e1290b9a1e223484ac51886af796d7eff0bd042a3d  sam2_weights/weights/mdcath_1.0/nn.enc.pt
+0207bd155f5fdc1c95dea8629637f7662c4baea4934830c98429b429ca41d3c4  sam2_weights/weights/mdcath_1.0/nn.gen.pt
+#
+# BioEmu2 checkpoint, used only by pipeline_local_bioemu.def and fetched only
+# by "download_weights.sh --bioemu". From huggingface.co/microsoft/bioemu2 at
+# revision dd4b0c1b69984b68edcb6200a544213be4d75242. The checkpoint hash is
+# also the file's Git LFS object id in that repository, so it can be checked
+# against the source independently of this file.
+3b4ba9236b7b458f47b40b694847b6bb4110c744becd6d2c53de7b1d04c07a81  bioemu2_weights/bioemu2-preview/checkpoint.ckpt
+90326e3b77e524420f5aad68a777355ecbbbe07bc006ddf88f7ee921b0f772e3  bioemu2_weights/bioemu2-preview/config.yaml

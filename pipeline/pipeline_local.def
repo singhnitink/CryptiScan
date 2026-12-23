@@ -63,12 +63,28 @@ From: nvcr.io/nvidia/cuda:12.5.1-base-ubuntu24.04
 	# --------------------------------------------------------------------------
 	# Python stack. Every version is pinned: an unpinned build drifts (an earlier
 	# image picked up pandas 3.x and huggingface_hub 1.x, which breaks the
-	# vendored CryptoBank loader). Torch goes first, from the cu124 index, so the
-	# later installs cannot pull a different build from PyPI.
+	# vendored CryptoBank loader).
 	# --------------------------------------------------------------------------
 	/opt/conda/bin/pip install --no-cache-dir \
 		torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 \
 		--index-url https://download.pytorch.org/whl/cu124
+
+	# Installing torch first does NOT keep it. peft declares "torch>=1.13.0",
+	# which the cu124 build satisfies, but pip re-resolves the whole set for
+	# each install command and, with no index restriction the second time, it
+	# takes the newest torch from PyPI and uninstalls the pinned one. That is
+	# not hypothetical: a rebuild on 2026-12-18 silently replaced
+	# 2.4.0+cu124 with 2.16.0+cu132, whose torch.load defaults to
+	# weights_only=True and therefore refuses the ESM-1v checkpoint -- the
+	# pipeline then failed at stage 4 with an unpickling error that names
+	# neither torch nor the pin. A constraints file is applied to every later
+	# pip call so no transitive floor can move these three again.
+	cat > /opt/pip-constraints.txt <<'CONSTRAINTS'
+torch==2.4.0
+torchvision==0.19.0
+torchaudio==2.4.0
+numpy==1.26.4
+CONSTRAINTS
 
 	# SAM2's own dependencies are pinned here, BEFORE it is installed, so that
 	# "pip install -e ." finds every floor already satisfied and upgrades
@@ -83,14 +99,14 @@ From: nvcr.io/nvidia/cuda:12.5.1-base-ubuntu24.04
 	# that names numpy but is caused by an unpinned pyarrow. 17.0.0 is the
 	# last release compatible with numpy 1.26.4 and satisfies datasets'
 	# pyarrow>=15.0.0 floor.
-	/opt/conda/bin/pip install --no-cache-dir \
+	/opt/conda/bin/pip install --no-cache-dir -c /opt/pip-constraints.txt \
 		numpy==1.26.4 \
 		scipy==1.13.1 \
 		pandas==2.2.2 \
 		biopython==1.85 \
 		mdtraj==1.10.3 \
 		diffusers==0.32.2 \
-		dm-tree \
+		dm-tree==0.1.10 \
 		transformers==4.44.2 \
 		huggingface_hub==0.24.6 \
 		pyarrow==17.0.0 \
@@ -99,7 +115,7 @@ From: nvcr.io/nvidia/cuda:12.5.1-base-ubuntu24.04
 		sentencepiece==0.2.0 \
 		matplotlib==3.9.2 \
 		fair-esm==2.0.0 \
-		gradio_client
+		gradio_client==2.7.1
 
 	# SAM2 (pinned to a stable commit to prevent breaking changes).
 	# This commit provides the src/sam/scripts/ layout, which is what the
@@ -107,7 +123,8 @@ From: nvcr.io/nvidia/cuda:12.5.1-base-ubuntu24.04
 	# back to an older commit: before the src/ move the module lived at the
 	# repository root as scripts/generate_ensemble.py and that import fails.
 	git clone https://github.com/giacomo-janson/sam2.git /opt/sam2
-	cd /opt/sam2 && git checkout ce076ed61482693ee01b3261df869dfbfddf9481 && /opt/conda/bin/pip install -e .
+	cd /opt/sam2 && git checkout ce076ed61482693ee01b3261df869dfbfddf9481 \
+		&& /opt/conda/bin/pip install --no-cache-dir -c /opt/pip-constraints.txt -e .
 	# Upstream typo: generate_ensemble.py calls _LOGGER.infox() right before
 	# writing the .top.pdb, which would abort the run at the last step.
 	sed -i 's/_LOGGER.infox/_LOGGER.info/g' /opt/sam2/src/sam/scripts/generate_ensemble.py
@@ -124,33 +141,62 @@ From: nvcr.io/nvidia/cuda:12.5.1-base-ubuntu24.04
 	/opt/conda/bin/conda create -y -n prep -c conda-forge --override-channels \
 		python=3.12 numpy=1.26.4 mdanalysis=2.7.0
 
-	# === STAGE 9 ===
+	# === STAGE 10 ===
 	# fpocket for cryptic-pocket volume, isolated in its own env for the same
 	# reason as the prep env: resolving it against conda-forge in the main env
 	# could move numpy out from under the pinned torch / mdtraj / SAM2 stack.
 	# It is a standalone binary invoked by subprocess, so the env it lives in
 	# is irrelevant to the Python that calls it.
+	#
+	# PINNED, to the build and not just the version. Guided (-P) detection
+	# behaves differently between releases, so an unpinned install makes the
+	# volumes this image reports depend on the date it was assembled: this
+	# recipe resolved 4.2.3 when the published numbers were produced, and
+	# conda-forge already offers 4.2.4, so an unpinned rebuild today would
+	# quietly use a different binary. 4.2.3 also has two builds; name the one
+	# that was used.
 	/opt/conda/bin/conda create -y -n analysis -c conda-forge --override-channels \
-		fpocket
+		fpocket=4.2.3=h5fd1fdb_2
 
-	# Record the fpocket build. Guided (-P) detection behaves differently
-	# between releases, so any volume this image reports has to be traceable
-	# to the binary that produced it.
-	/opt/conda/envs/analysis/bin/fpocket 2>&1 | head -1 \
-		> /opt/pipeline/FPOCKET_VERSION.txt || true
+	# Record the resolved build, from conda rather than from the program.
+	# fpocket prints no usable version: run with no arguments its first line
+	# is "***** POCKET HUNTING BEGINS *****", and the banner it does carry
+	# still says 4.0 at 4.2.3. Same form as MUTATE_VERSION.txt below.
+	/opt/conda/bin/conda list -n analysis '^fpocket$' \
+		> /opt/pipeline/FPOCKET_VERSION.txt
 	# === END STAGE 10 ===
 
 	# === STAGE 5 ===
-	# PDBFixer + OpenMM for mutagenesis (replaces MODELLER, whose licence does
-	# not allow it to be redistributed inside this image). Own env for the
-	# same reason as prep/analysis; pdbfixer pulls in openmm. Unpinned, so the
-	# exact build is recorded: the relaxed side chains depend on the force
-	# field files that ship with openmm.
+	# PDBFixer + OpenMM for mutagenesis. Both are MIT licensed, so they ship
+	# inside this image and no license key is needed. Own env for the same
+	# reason as prep/analysis.
+	#
+	# PINNED, all three. This env used to be created as just "pdbfixer", which
+	# left openmm and numpy to whatever conda-forge offered on the day of the
+	# build. The relaxed side chains depend on the force-field files and the
+	# integrator that ship with openmm, so an image built later could place
+	# them differently from the same seed -- and the mutagenesis step is now
+	# required to reproduce exactly (openmm_mutate.py seeds every generator
+	# and runs single-threaded for that reason). These are the versions the
+	# published image resolved.
 	/opt/conda/bin/conda create -y -n mutate -c conda-forge --override-channels \
-		python=3.12 pdbfixer
-	/opt/conda/bin/conda list -n mutate '^(openmm|pdbfixer)$' \
+		python=3.12 pdbfixer=1.12 openmm=8.6.1=py312hdfcc665_0 numpy=2.5.4
+	/opt/conda/bin/conda list -n mutate '^(openmm|pdbfixer|numpy)$' \
 		> /opt/pipeline/MUTATE_VERSION.txt
 	# === END STAGE 5 ===
+
+	# A complete record of what this image actually contains, so that any
+	# result can be traced to exact builds and a later image can be compared
+	# against this one. Pins say what was asked for; this says what was got.
+	{
+		echo "# CryptiScan image environment record"
+		echo "# main env (pip):"
+		/opt/conda/bin/pip freeze
+		for e in prep analysis mutate; do
+			echo "# conda env: $e"
+			/opt/conda/bin/conda list -n "$e" --explicit | grep -v '^[#@]' || true
+		done
+	} > /opt/pipeline/ENVIRONMENT.txt
 	/opt/conda/bin/conda clean -y --all
 
 	# --------------------------------------------------------------------------
@@ -196,6 +242,23 @@ for m in mods:
         print('  MISSING %-18s (%s)' % (m, type(e).__name__)); bad.append(m)
 sys.exit(1 if bad else 0)
 "
+	# The pinned torch must still BE the pinned torch after every later pip
+	# command. Checked by version and, more to the point, by behavior: the
+	# ESM-1v checkpoint contains an argparse.Namespace, which torch.load
+	# refuses from 2.6 onward under its weights_only default. Reproduced here
+	# in milliseconds instead of by loading 7.3 GB of weights.
+	/opt/conda/bin/python3 -c "
+import argparse, io, torch
+v = torch.__version__
+assert v.startswith('2.4.0'), 'torch drifted to %s; the pin was overridden by a later pip install' % v
+assert torch.version.cuda == '12.4', 'torch CUDA build is %s, expected 12.4' % torch.version.cuda
+buf = io.BytesIO()
+torch.save(argparse.Namespace(a=1), buf)
+buf.seek(0)
+torch.load(buf)
+print('  OK      torch              %s  (loads a Namespace checkpoint, as ESM-1v needs)' % v)
+"
+
 	echo "--- mutagenesis env (Stage 5, PDBFixer + OpenMM) ---"
 	test -x /opt/conda/envs/mutate/bin/python3
 	/opt/conda/envs/mutate/bin/python3 -c "
@@ -209,9 +272,14 @@ print('  OK      amber14 + GBn2 force field loads')
 	# as combined mode does. GLY124 -> ARG also has to build a CB from nothing.
 	MUT_TMP=$(mktemp -d)
 	cp /opt/pipeline/testdata/2wgb.pdb "$MUT_TMP/"
+	# --threads is the run-time default of 1, which exists to make stage 6
+	# reproducible and costs about ten minutes per mutation. These two runs
+	# check that the environment works and that numbering survives, not that
+	# the output repeats, so they are given every core instead.
+	MUT_J=$(nproc)
 	(cd "$MUT_TMP" \
-		&& /opt/conda/envs/mutate/bin/python3 /opt/pipeline/openmm_mutate.py 2wgb 121 ARG A > mut1.log 2>&1 \
-		&& /opt/conda/envs/mutate/bin/python3 /opt/pipeline/openmm_mutate.py 2wgbARG121 124 ARG A > mut2.log 2>&1) \
+		&& /opt/conda/envs/mutate/bin/python3 /opt/pipeline/openmm_mutate.py 2wgb 121 ARG A --threads "$MUT_J" > mut1.log 2>&1 \
+		&& /opt/conda/envs/mutate/bin/python3 /opt/pipeline/openmm_mutate.py 2wgbARG121 124 ARG A --threads "$MUT_J" > mut2.log 2>&1) \
 		|| { cat "$MUT_TMP"/mut*.log; exit 1; }
 	/opt/conda/envs/mutate/bin/python3 -c "
 import sys
@@ -238,6 +306,26 @@ assert shift < 0.01, 'backbone moved by %.3f A' % shift
 print('  OK      F121R + G124R built, numbering kept, CA shift %.4f A' % shift)
 " /opt/pipeline/testdata/2wgb.pdb "$MUT_TMP/2wgbARG121ARG124.pdb"
 	rm -rf "$MUT_TMP"
+
+	# Stage 6 reproducibility is NOT checked here. Proving that a repeated
+	# mutation is byte-identical means running the anneal again, single
+	# threaded, for ten minutes, and it is a property of the pipeline rather
+	# than of image assembly. It is verified after the build, more thoroughly
+	# than a build could, by
+	#     tests/container/check_stage6_determinism.sh
+	# which also varies the thread count and GPU visibility. What IS asserted
+	# here is the cheap half: that the settings reproducibility depends on are
+	# actually baked into this image.
+	grep -q 'random.seed(a.seed)' /opt/pipeline/openmm_mutate.py
+	grep -q 'setPropertyDefaultValue("Threads"' /opt/pipeline/openmm_mutate.py
+	grep -q 'PDBFixer(filename=src, platform=platform)' /opt/pipeline/openmm_mutate.py
+	echo "  OK      stage 6 carries its three reproducibility settings"
+
+	grep -qE '^openmm[[:space:]]+8\.6\.1[[:space:]]' /opt/pipeline/MUTATE_VERSION.txt
+	grep -qE '^pdbfixer[[:space:]]+1\.12[[:space:]]' /opt/pipeline/MUTATE_VERSION.txt
+	echo "  OK      mutagenesis env is the pinned one: $(awk '/^(openmm|pdbfixer)/{printf "%s %s  ", $1, $2}' /opt/pipeline/MUTATE_VERSION.txt)"
+	test -s /opt/pipeline/ENVIRONMENT.txt
+	echo "  OK      ENVIRONMENT.txt records $(grep -vc '^#' /opt/pipeline/ENVIRONMENT.txt) installed packages"
 
 	echo "--- SAM2 patch ---"
 	test -f /opt/sam2/src/sam/scripts/generate_ensemble.py
@@ -286,6 +374,15 @@ print('  OK      pyarrow           %s  (numpy %s compatible)' % (pyarrow.__versi
 	test -x /opt/conda/envs/analysis/bin/fpocket
 	echo "  OK      fpocket binary present"
 	/opt/conda/envs/analysis/bin/fpocket 2>&1 | head -1 > /dev/null
+
+	# The recorded version must be the conda row, never the program's banner.
+	# The old capture took the binary's first line of output, which is
+	# "***** POCKET HUNTING BEGINS *****", and that string is what every
+	# pocket_summary.json carried as its fpocket_version. Fail the build
+	# rather than ship an unidentifiable binary again.
+	grep -qE '^fpocket[[:space:]]+[0-9]+\.[0-9]+' /opt/pipeline/FPOCKET_VERSION.txt
+	echo "  OK      FPOCKET_VERSION.txt records a real version: $(awk '/^fpocket/{print $2}' /opt/pipeline/FPOCKET_VERSION.txt)"
+
 	/opt/conda/bin/python3 /opt/pipeline/cryptic_pocket_analysis.py --help > /dev/null
 	echo "  OK      cryptic_pocket_analysis.py runs in the main env"
 
@@ -339,7 +436,7 @@ sys.exit(1 if bad else 0)
 
 %labels
 	Name CryptiScan-local
-	Version 1.2
+	Version 1.3
 	Mode local-offline
 	Description Cryptic-pocket scan with local ProtT5 inference, ESM-1v scoring, PDBFixer/OpenMM mutagenesis, matched aSAM ensembles, guided fpocket quantification and publication figures
 

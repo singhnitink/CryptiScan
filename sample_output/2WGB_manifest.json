@@ -1,6 +1,20 @@
 {
   "pdb": "2WGB",
+  "pdb_input": "2WGB",
   "chain": "A",
+  "device": "cuda",
+  "device_esm": "cuda",
+  "mutate_threads": 1,
+  "chain_breaks": [
+    {
+      "after": "SER136",
+      "before": "PRO140",
+      "after_resid": 136,
+      "before_resid": 140,
+      "c_n_distance_A": 6.82,
+      "residues_missing_by_numbering": 3
+    }
+  ],
   "mode": "combined",
   "mutation_engine": "PDBFixer + OpenMM",
   "strategy": "esm",
@@ -1089,5 +1103,5 @@
     }
   ],
   "sam2_input": "sam2_input.pdb",
-  "next_stage": "ensemble generation (aSAM / BioEmu)"
+  "next_stage": "ensemble generation (aSAM)"
 }
